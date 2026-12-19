@@ -105,6 +105,13 @@ one command per stage (`phone-bench apple-boot --stage … --exploit`,
 `phone-bench apple-kexec --zimage … --dtb … --stub … --exploit`) instead of the
 script.
 
+## Made with AI
+
+Most of the code here was written by AI agents: Claude (Anthropic) did most of the building and
+debugging, and models from other providers, run through [OpenCode](https://opencode.ai), took over
+searching, reading and smaller tasks. Every result was checked on the phone itself, but the
+patches have had no independent human review: read them before you rely on them.
+
 ## Credits
 
 This stands on the work of others:
