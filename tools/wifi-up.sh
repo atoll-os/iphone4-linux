@@ -56,9 +56,9 @@ then
   MODDIR=/lib/modules/a4
 else
   log "deploy modules"
-  (cd "$TOOLS" && ./phone-bench apple-tools --host "$PHONE" --port "$PORT" \
+  "$PHONE_BENCH" apple-tools --host "$PHONE" --port "$PORT" \
     --from "$MODS" --file cfg80211.ko --file brcmutil.ko --file brcmfmac.ko \
-    --file brcmfmac-wcc.ko --file sdhci-s5l8930.ko >/dev/null)
+    --file brcmfmac-wcc.ko --file sdhci-s5l8930.ko >/dev/null
 fi
 
 if phone 20 <<'EOF' | grep -q brcmfmac4329-sdio.bin
@@ -85,8 +85,8 @@ else
     grep -qi "^$key=" "$FW/brcmfmac4329-sdio.txt" ||
       echo "$key=$MAC" >> "$FW/brcmfmac4329-sdio.txt"
   done
-  (cd "$TOOLS" && ./phone-bench apple-tools --host "$PHONE" --port "$PORT" \
-    --from "$FW" --file brcmfmac4329-sdio.bin --file brcmfmac4329-sdio.txt >/dev/null)
+  "$PHONE_BENCH" apple-tools --host "$PHONE" --port "$PORT" \
+    --from "$FW" --file brcmfmac4329-sdio.bin --file brcmfmac4329-sdio.txt >/dev/null
   FIRMWARE_MOVE="mkdir -p /lib/firmware/brcm; mv /tmp/brcmfmac4329-sdio.bin /tmp/brcmfmac4329-sdio.txt /lib/firmware/brcm/"
 fi
 

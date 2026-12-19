@@ -91,10 +91,10 @@ exit
 EOF
 then
   log "deploy image and modules"
-  (cd "$TOOLS" && ./phone-bench apple-tools --host "$PHONE" --port "$PORT" \
-    --from "$WORK/mods" --file squashfs.ko --file overlay.ko >/dev/null)
-  (cd "$TOOLS" && ./phone-bench apple-tools --host "$PHONE" --port "$PORT" \
-    --from "$WORK/sxmo" --file sxmo.squashfs >/dev/null)
+  "$PHONE_BENCH" apple-tools --host "$PHONE" --port "$PORT" \
+    --from "$WORK/mods" --file squashfs.ko --file overlay.ko >/dev/null
+  "$PHONE_BENCH" apple-tools --host "$PHONE" --port "$PORT" \
+    --from "$WORK/sxmo" --file sxmo.squashfs >/dev/null
 
   log "mount"
   phone 40 <<'EOF' | tail -3
@@ -136,10 +136,10 @@ if [ -f "$KO" ] && [ -f "$FW_SRC" ]; then
         $((size & 255)) $(((size >> 8) & 255)) $(((size >> 16) & 255)) $(((size >> 24) & 255))
       cat "$FW_SRC"; } > "$FW"
   fi
-  (cd "$TOOLS" && ./phone-bench apple-tools --host "$PHONE" --port "$PORT" \
-    --from "$(dirname "$KO")" --file apple_z2.ko >/dev/null)
-  (cd "$TOOLS" && ./phone-bench apple-tools --host "$PHONE" --port "$PORT" \
-    --from "$(dirname "$FW")" --file n90-z2.bin >/dev/null)
+  "$PHONE_BENCH" apple-tools --host "$PHONE" --port "$PORT" \
+    --from "$(dirname "$KO")" --file apple_z2.ko >/dev/null
+  "$PHONE_BENCH" apple-tools --host "$PHONE" --port "$PORT" \
+    --from "$(dirname "$FW")" --file n90-z2.bin >/dev/null
   phone 40 <<'EOF' | tail -1
 mkdir -p /lib/firmware/apple; mv /tmp/n90-z2.bin /lib/firmware/apple/ 2>/dev/null
 i2c-probe write 0 0x74 0x16 0x6e >/dev/null
