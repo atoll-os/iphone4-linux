@@ -1,0 +1,1019 @@
+diff --git a/drivers/video/fbdev/Kconfig b/drivers/video/fbdev/Kconfig
+index c21484d15..0c759611a 100644
+--- a/drivers/video/fbdev/Kconfig
++++ b/drivers/video/fbdev/Kconfig
+@@ -620,6 +620,18 @@ config FB_PVR2
+ 	  (<file:drivers/video/fbdev/pvr2fb.c>). Please see the file
+ 	  <file:Documentation/fb/pvr2fb.rst>.
+ 
++config FB_SGX535_ACCEL
++	tristate "PowerVR SGX535 2D acceleration (iPhone 4)"
++	depends on FB
++	select FB_CFB_FILLRECT
++	select FB_CFB_COPYAREA
++	select FB_CFB_IMAGEBLIT
++	select BITREVERSE
++	help
++	  Uses the standalone 2D core of the PowerVR SGX535 in the Apple
++	  S5L8930 to accelerate framebuffer copies (fbcon scrolling). The
++	  console keeps working without it.
++
+ config FB_OPENCORES
+ 	tristate "OpenCores VGA/LCD core 2.0 framebuffer support"
+ 	depends on FB && HAS_DMA
+diff --git a/drivers/video/fbdev/Makefile b/drivers/video/fbdev/Makefile
+index b3d12f977..47be219a5 100644
+--- a/drivers/video/fbdev/Makefile
++++ b/drivers/video/fbdev/Makefile
+@@ -113,6 +113,7 @@ obj-$(CONFIG_FB_CARMINE)          += carminefb.o
+ obj-$(CONFIG_FB_MB862XX)	  += mb862xx/
+ obj-$(CONFIG_FB_HYPERV)		  += hyperv_fb.o
+ obj-$(CONFIG_FB_OPENCORES)	  += ocfb.o
++obj-$(CONFIG_FB_SGX535_ACCEL)	  += sgx535-accel.o
+ obj-$(CONFIG_FB_SM712)		  += sm712fb.o
+ 
+ # Platform or fallback drivers go here
+diff --git a/drivers/video/fbdev/sgx535-accel.c b/drivers/video/fbdev/sgx535-accel.c
+new file mode 100644
+index 000000000..3890dfee2
+--- /dev/null
++++ b/drivers/video/fbdev/sgx535-accel.c
+@@ -0,0 +1,978 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * atoll-lcd - the iPhone 4 display framebuffer, with SGX535 2D acceleration
++ *
++ * The bootloader leaves the 640x960 panel scanning out a 32 bpp buffer at
++ * 0x0f700000; this driver owns that buffer and registers it as the system
++ * framebuffer.  The PowerVR SGX535 next to it has a standalone 2D core - a
++ * 10-dword packet on its FIFO port copies a rectangle between surfaces,
++ * with the addresses translated through BIF_TWOD_REQ_BASE - which needs no
++ * GPU microkernel.  When the SGX answers, copyarea (fbcon scrolling) runs
++ * there; fills and text stay on the CPU.  Any failure leaves the plain CPU
++ * framebuffer in place: the console must never depend on the GPU.
++ *
++ * The 2D packet layout is the one the public gma500 driver builds in
++ * drivers/gpu/drm/gma500/accel_2d.c; the SGX register sequence is the one
++ * the bring-up probe verified on this hardware (tools/phone-bench/
++ * apple-linux/n90/sgx-probe).
++ */
++
++#include <linux/bitrev.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/fb.h>
++#include <linux/io.h>
++#include <linux/irqflags.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/uaccess.h>
++
++/* SGX registers this driver touches (offsets from the SGX base). */
++#define SGX_CLKGATECTL		0x0000
++#define SGX_SOFT_RESET		0x0080
++#define SGX_EVENT_STATUS	0x012c
++#define SGX_EVENT_HOST_CLEAR	0x0134
++#define SGX_EVENT_STATUS2	0x0118
++#define SGX_EVENT_HOST_CLEAR2	0x0114
++#define SGX_BIF_CTRL		0x0c00
++#define SGX_BIF_INT_STAT	0x0c04
++#define SGX_BIF_FAULT		0x0c08
++#define SGX_BIF_TILE0		0x0c0c
++#define SGX_BIF_DIR_LIST0	0x0c84
++#define SGX_BIF_TWOD_REQ_BASE	0x0c88
++#define SGX_BIF_MEM_ARB_CONFIG	0x0ca0
++#define SGX_BIF_MEM_REQ_STAT	0x0ca8
++#define SGX_2D_BLIT_STATUS	0x0e04
++#define SGX_2D_SOCIF		0x0e18
++#define SGX_2D_SLAVE_PORT	0x4000
++
++#define SGX_BIF_CTRL_PAUSE	0x2
++#define SGX_BIF_CTRL_CLEAR_FAULT	0x10
++#define SGX_BIF_CTRL_INVALDC	0x8
++
++#define SGX_2D_STATUS_BUSY	0x01000000
++#define SGX_2D_SOCIF_EMPTY	0x80
++#define SGX_2D_PACKET_WORDS	10
++
++/* Directory list registers: BASE1..BASE15 at 0xc38..0xc70, BASE0 at 0xc84
++ * (the SGX535 header's layout, confirmed against the EMGD branch). */
++#define SGX_BIF_DIR_LIST_FIRST	0x0c38
++#define SGX_BIF_DIR_LIST_LAST	0x0c70
++
++#define SGX_MMU_PTE_VALID	0x1
++#define SGX_MMU_PTE_CACHECONSISTENT 0x8
++#define SGX_MMU_PDE_VALID	0x1
++
++/* 4 KiB pages, 1024 entries per page table: one directory entry per 4 MiB. */
++#define SGX_PT_ENTRIES		1024
++#define SGX_PT_COUNT		7	/* PD page + 7 page tables */
++#define SGX_PDE_SPAN		SZ_4M
++
++/* 2D packet block headers (gma500 psb_reg.h). */
++#define SGX_2D_FENCE_BH		0x70000000
++#define SGX_2D_SRC_SURF_BH	0x90000000
++#define SGX_2D_DST_SURF_BH	0xa0000000
++#define SGX_2D_SRC_OFF_BH	0x30000000
++#define SGX_2D_BLIT_BH		0x80000000
++#define SGX_2D_FLUSH_BH		0xf0000000
++#define SGX_2D_SRC_PAL_BH	0xc0000000
++#define SGX_2D_SRC_1_PAL	0x00000000
++#define SGX_2D_BLIT_USE_PAT	0x00010000
++#define SGX_2D_ROP3_SRCCOPY	0x0000cccc
++#define SGX_2D_ROP3_PATCOPY	0x0000f0f0	/* with USE_PAT clear: fill colour */
++#define SGX_2D_ROP3_PATINVERT	0x00005a5a	/* dst ^= fill colour */
++#define SGX_2D_FMT_8888ARGB	0x00060000
++#define SGX_2D_COPYORDER_SHIFT	23
++
++/* Staging area the 2D reads glyphs from: a palette page (1 KiB aligned, two
++ * ARGB entries used) followed by the 1-bit glyph bitmap. Mapped in the SGX
++ * MMU right behind the framebuffer, so it shares its page table. */
++#define ATOLL_STAGE_SIZE	(2 * SZ_4K)
++#define ATOLL_STAGE_BITMAP	SZ_1K
++#define ATOLL_STAGE_MAX		(ATOLL_STAGE_SIZE - ATOLL_STAGE_BITMAP)
++
++/* How the 2D orders the pixels of a 1-bit source, found by the self-test. */
++enum atoll_bit_order { ATOLL_BITS_FBCON, ATOLL_BITS_REV8, ATOLL_BITS_SWAB32 };
++
++struct atoll_fb {
++	struct device *dev;
++	struct fb_info *info;
++	void __iomem *fb;
++	void __iomem *sgx;
++	void __iomem *pmgr;
++	u32 phys;
++	u32 size;
++	u32 stride;
++	u32 *pd;
++	dma_addr_t pd_phys;
++	void *pd_mem;
++	struct {
++		unsigned pde;
++		u32 *cpu;
++	} pts[SGX_PT_COUNT];
++	unsigned pt_used;
++	bool sgx_ok;
++	bool fill_ok;		/* the 2D fill passed its own self-test */
++	bool text_ok;		/* 1-bit glyph expansion passed its self-test */
++	bool cursor_ok;		/* the XOR fill passed its own self-test */
++	bool cur_on;		/* a cursor is XORed into the framebuffer */
++	int cur_x, cur_y, cur_w, cur_h;
++	u32 cur_pat;
++	enum atoll_bit_order bits;
++	u8 *stage;
++	dma_addr_t stage_phys;
++	u32 stage_off;		/* stage offset from the 2D window base */
++	struct mutex lock;	/* serialises the 2D engine */
++	u32 palette[16];	/* fbcon's text colours for truecolor */
++};
++
++static inline u32 sgx_rd(struct atoll_fb *a, u32 off)
++{
++	return readl(a->sgx + off);
++}
++
++static inline void sgx_wr(struct atoll_fb *a, u32 off, u32 val)
++{
++	writel(val, a->sgx + off);
++}
++
++/* Power and clock the SGX from the PMGR, bring it out of reset and install
++ * the page directory - the sequence SGXDriver535's initSGX uses, verified
++ * on this phone by the bring-up probe. */
++static int sgx_hw_init(struct atoll_fb *a)
++{
++	int i;
++
++	sgx_wr(a, SGX_BIF_CTRL, SGX_BIF_CTRL_PAUSE);
++	msleep(1);
++	if (sgx_rd(a, SGX_BIF_INT_STAT) & 0x3fff) {
++		sgx_wr(a, SGX_BIF_CTRL,
++		       SGX_BIF_CTRL_PAUSE | SGX_BIF_CTRL_CLEAR_FAULT);
++		msleep(1);
++		sgx_wr(a, SGX_BIF_CTRL, SGX_BIF_CTRL_PAUSE);
++		msleep(1);
++		sgx_wr(a, SGX_EVENT_HOST_CLEAR, sgx_rd(a, SGX_EVENT_STATUS));
++		sgx_wr(a, SGX_EVENT_HOST_CLEAR2, sgx_rd(a, SGX_EVENT_STATUS2));
++	}
++	for (i = 0; i < 0x9c42; i++)
++		if (sgx_rd(a, SGX_BIF_MEM_REQ_STAT) == 0)
++			break;
++	sgx_wr(a, SGX_SOFT_RESET, 0x7f);
++	msleep(1);
++	sgx_wr(a, 0x0c74, 0);			/* BIF_BANK_SET */
++	sgx_wr(a, 0x0c78, 0);			/* BIF_BANK0 */
++	sgx_wr(a, SGX_BIF_MEM_ARB_CONFIG, 0xc07c);
++	sgx_wr(a, SGX_BIF_DIR_LIST0, a->pd_phys);
++	sgx_wr(a, SGX_SOFT_RESET, 0x7e);
++	msleep(1);
++	sgx_wr(a, SGX_BIF_CTRL, SGX_BIF_CTRL_INVALDC);
++	msleep(1);
++	sgx_wr(a, SGX_BIF_CTRL, 0);
++	msleep(1);
++	sgx_wr(a, SGX_SOFT_RESET, 0);
++	msleep(1);
++
++	/* Tiling windows as initSGX leaves them (TILE1, TILE2). */
++	sgx_wr(a, SGX_BIF_TILE0 + 4, 0x0beffe00);
++	sgx_wr(a, SGX_BIF_TILE0 + 8, 0x0cffff00);
++
++	for (i = SGX_BIF_DIR_LIST_FIRST; i <= SGX_BIF_DIR_LIST_LAST; i += 4)
++		sgx_wr(a, i, a->pd_phys);
++	sgx_wr(a, SGX_BIF_DIR_LIST0, a->pd_phys);
++	sgx_wr(a, SGX_BIF_CTRL, SGX_BIF_CTRL_INVALDC);
++	msleep(1);
++	sgx_wr(a, SGX_BIF_CTRL, 0);
++
++	sgx_wr(a, SGX_BIF_TWOD_REQ_BASE, a->phys);
++	if (sgx_rd(a, SGX_BIF_INT_STAT)) {
++		dev_warn(a->dev, "BIF fault after init: %08x/%08x\n",
++			 sgx_rd(a, SGX_BIF_INT_STAT), sgx_rd(a, SGX_BIF_FAULT));
++		return -EIO;
++	}
++	return 0;
++}
++
++/* Map a physical range identity into the SGX page directory, one page table
++ * per 4 MiB span, reusing a page table when ranges share it. */
++static int sgx_map_phys(struct atoll_fb *a, u32 va, u32 pa, unsigned pages)
++{
++	unsigned done = 0;
++
++	while (done < pages) {
++		u32 cur = va + done * PAGE_SIZE;
++		unsigned pde = cur >> 22;
++		unsigned span = SGX_PDE_SPAN - (cur & (SGX_PDE_SPAN - 1));
++		unsigned n = pages - done, i, k;
++		u32 *pt = NULL;
++
++		if (n * PAGE_SIZE > span)
++			n = span / PAGE_SIZE;
++		for (k = 0; k < a->pt_used; k++)
++			if (a->pts[k].pde == pde)
++				pt = a->pts[k].cpu;
++		if (!pt) {
++			dma_addr_t pt_phys;
++
++			if (a->pt_used >= SGX_PT_COUNT)
++				return -ENOMEM;
++			pt = (u32 *)((char *)a->pd_mem +
++				     (a->pt_used + 1) * SZ_4K);
++			pt_phys = a->pd_phys + (a->pt_used + 1) * SZ_4K;
++			a->pts[a->pt_used].pde = pde;
++			a->pts[a->pt_used].cpu = pt;
++			a->pt_used++;
++			memset(pt, 0, SZ_4K);
++			a->pd[pde] = (u32)pt_phys | SGX_MMU_PDE_VALID;
++		}
++		for (i = 0; i < n; i++)
++			pt[((cur + i * PAGE_SIZE) >> 12) & (SGX_PT_ENTRIES - 1)] =
++				(pa + (done + i) * PAGE_SIZE) |
++				SGX_MMU_PTE_CACHECONSISTENT | SGX_MMU_PTE_VALID;
++		done += n;
++	}
++	return 0;
++}
++
++/* fbcon draws the cursor from a context where sleeping is not allowed
++ * (register_framebuffer runs it with preemption disabled), so the mutex is
++ * only taken when the caller may sleep; otherwise the CPU draws. */
++static bool atoll_lock(struct atoll_fb *a)
++{
++	if (in_atomic() || irqs_disabled())
++		return false;
++	mutex_lock(&a->lock);
++	return true;
++}
++
++static void sgx_2d_wait(struct atoll_fb *a)
++{
++	unsigned i;
++
++	for (i = 0; i < 10000; i++) {
++		if (!(sgx_rd(a, SGX_2D_BLIT_STATUS) & SGX_2D_STATUS_BUSY) &&
++		    sgx_rd(a, SGX_2D_SOCIF) == SGX_2D_SOCIF_EMPTY)
++			return;
++		udelay(10);
++	}
++	dev_warn_ratelimited(a->dev, "2D did not drain\n");
++}
++
++static void sgx_2d_submit_n(struct atoll_fb *a, const u32 *packet,
++			    unsigned words)
++{
++	unsigned i;
++
++	for (i = 0; i < 10000; i++) {
++		u32 v = sgx_rd(a, SGX_2D_SOCIF);
++
++		if ((v & 0xff) >= words || v == SGX_2D_SOCIF_EMPTY)
++			break;
++		udelay(10);
++	}
++	for (i = 0; i < words; i++)
++		sgx_wr(a, SGX_2D_SLAVE_PORT, packet[i]);
++	(void)sgx_rd(a, SGX_2D_SLAVE_PORT);
++	sgx_2d_wait(a);
++}
++
++static void sgx_2d_submit(struct atoll_fb *a, const u32 *packet)
++{
++	sgx_2d_submit_n(a, packet, SGX_2D_PACKET_WORDS);
++}
++
++/* Fill a rectangle with one colour (gma500's psb_accel_2d_fillrect layout):
++ * the destination offset carries the position, so the XY word stays 0. */
++static void atoll_2d_fill(struct atoll_fb *a, u32 dst, unsigned w, unsigned h,
++			  u32 colour, u32 rop)
++{
++	u32 packet[8];
++
++	packet[0] = SGX_2D_FENCE_BH;
++	packet[1] = SGX_2D_DST_SURF_BH | SGX_2D_FMT_8888ARGB | a->stride;
++	packet[2] = dst;
++	packet[3] = SGX_2D_BLIT_BH | rop;
++	packet[4] = colour;
++	packet[5] = 0;
++	packet[6] = w << 12 | h;
++	packet[7] = SGX_2D_FLUSH_BH;
++	sgx_2d_submit_n(a, packet, ARRAY_SIZE(packet));
++}
++
++/* One 2D copy of a rectangle, both surfaces in the framebuffer window. */
++static void atoll_2d_copy(struct atoll_fb *a, u32 src, u32 dst, u32 src_stride,
++			  u32 dst_stride, unsigned w, unsigned h, u32 direction)
++{
++	u32 packet[SGX_2D_PACKET_WORDS];
++
++	packet[0] = SGX_2D_FENCE_BH;
++	packet[1] = SGX_2D_DST_SURF_BH | SGX_2D_FMT_8888ARGB | dst_stride;
++	packet[2] = dst;
++	packet[3] = SGX_2D_SRC_SURF_BH | SGX_2D_FMT_8888ARGB | src_stride;
++	packet[4] = src;
++	packet[5] = SGX_2D_SRC_OFF_BH;
++	packet[6] = SGX_2D_BLIT_BH | SGX_2D_BLIT_USE_PAT |
++		    SGX_2D_ROP3_SRCCOPY | direction << SGX_2D_COPYORDER_SHIFT;
++	packet[7] = 0;
++	packet[8] = w << 12 | h;
++	packet[9] = SGX_2D_FLUSH_BH;
++	mutex_lock(&a->lock);
++	sgx_2d_submit(a, packet);
++	mutex_unlock(&a->lock);
++}
++
++/* Prove the 2D can really move a pixel through the framebuffer's page table
++ * entries before the console is allowed to rely on it: copy one pixel, read
++ * it back from the CPU, restore both pixels.  A CPU cache line cannot fake
++ * this - the framebuffer is mapped write-combined (uncached) on the CPU. */
++static bool atoll_sgx_selftest(struct atoll_fb *a)
++{
++	/* Away from the window base, which the 2D itself touches. */
++	u32 *p0 = (u32 __iomem *)((char __iomem *)a->fb + 0x1000);
++	u32 saved0 = readl(p0), saved1 = readl(p0 + 1);
++	const u32 want = 0xff00ff00;
++	bool ok;
++
++	writel(want, p0);
++	atoll_2d_copy(a, 0x1000, 0x1004, a->stride, a->stride, 1, 1, 0);
++	ok = readl(p0 + 1) == want;
++	writel(saved0, p0);
++	writel(saved1, p0 + 1);
++	return ok;
++}
++
++/* Same idea for the fill: 2x1 pixels, a colour whose byte order shows. The
++ * value read back is logged on failure, so a channel swap is visible. */
++static bool atoll_fill_selftest(struct atoll_fb *a)
++{
++	u32 *p0 = (u32 __iomem *)((char __iomem *)a->fb + 0x2000);
++	u32 saved[3] = { readl(p0), readl(p0 + 1), readl(p0 + 2) };
++	const u32 want = 0xff123456;
++	u32 got0, got1, got2;
++
++	writel(0, p0);
++	writel(0, p0 + 1);
++	writel(0, p0 + 2);
++	mutex_lock(&a->lock);
++	atoll_2d_fill(a, 0x2000, 2, 1, want, SGX_2D_ROP3_PATCOPY);
++	mutex_unlock(&a->lock);
++	got0 = readl(p0);
++	got1 = readl(p0 + 1);
++	got2 = readl(p0 + 2);
++	writel(saved[0], p0);
++	writel(saved[1], p0 + 1);
++	writel(saved[2], p0 + 2);
++	if (got0 == want && got1 == want && got2 == 0)
++		return true;
++	dev_warn(a->dev, "2D fill self-test: read %08x %08x %08x, want %08x %08x 0\n",
++		 got0, got1, got2, want, want);
++	return false;
++}
++
++/* The console cursor XORs the rows it covers (see atoll_fb_cursor), so the
++ * 2D must XOR exactly two pixels and leave the rest untouched: XOR twice and
++ * the pixels must be back. */
++static bool atoll_cursor_selftest(struct atoll_fb *a)
++{
++	u32 *p0 = (u32 __iomem *)((char __iomem *)a->fb + 0x3000);
++	u32 saved[2] = { readl(p0), readl(p0 + 1) };
++	const u32 pat = 0xffffffff;
++	bool ok;
++
++	writel(0x12345678, p0);
++	writel(0xff00ff00, p0 + 1);
++	mutex_lock(&a->lock);
++	atoll_2d_fill(a, 0x3000, 2, 1, pat, SGX_2D_ROP3_PATINVERT);
++	mutex_unlock(&a->lock);
++	ok = readl(p0) == ~0x12345678u && readl(p0 + 1) == ~0xff00ff00u;
++	mutex_lock(&a->lock);
++	atoll_2d_fill(a, 0x3000, 2, 1, pat, SGX_2D_ROP3_PATINVERT);
++	mutex_unlock(&a->lock);
++	ok = ok && readl(p0) == 0x12345678 && readl(p0 + 1) == 0xff00ff00;
++	writel(saved[0], p0);
++	writel(saved[1], p0 + 1);
++	if (!ok)
++		dev_warn(a->dev, "2D XOR self-test failed\n");
++	return ok;
++}
++
++/* fbcon XORs the glyph under the cursor with the cursor shape, and on screen
++ * that is every pixel of the covered rows XORed with fg ^ bg. The 2D fills
++ * those rows with PATINVERT, one row per op; the old cursor is XORed back
++ * first, so no pixels need saving. */
++static int atoll_fb_cursor(struct fb_info *info, struct fb_cursor *cur)
++{
++	struct atoll_fb *a = info->par;
++	struct fb_image *img = &cur->image;
++	unsigned wb, row, i, first = 0, last = 0;
++	bool any = false;
++	u32 pattern;
++
++	if (!a->cursor_ok || cur->rop != ROP_XOR)
++		return -EINVAL;
++	if (!atoll_lock(a))
++		return a->cur_on ? 0 : -EINVAL;
++	if (a->cur_on) {
++		for (row = 0; row < a->cur_h; row++)
++			atoll_2d_fill(a, (a->cur_y + row) * a->stride + a->cur_x * 4,
++				      a->cur_w, 1, a->cur_pat, SGX_2D_ROP3_PATINVERT);
++		a->cur_on = false;
++	}
++	if (cur->enable && img->width && img->dx + img->width <= info->var.xres) {
++		wb = (img->width + 7) / 8;
++		for (row = 0; row < img->height; row++) {
++			bool hit = false;
++
++			for (i = 0; i < wb; i++)
++				hit = hit || cur->mask[row * wb + i];
++			if (hit) {
++				if (!any)
++					first = row;
++				last = row;
++				any = true;
++			}
++		}
++		if (any && img->dy + last < info->var.yres) {
++			u32 *pp = info->pseudo_palette;
++
++			pattern = (pp[img->fg_color & 15] ^ pp[img->bg_color & 15]) |
++				  0xff000000;
++			for (row = first; row <= last; row++)
++				atoll_2d_fill(a, (img->dy + row) * a->stride + img->dx * 4,
++					      img->width, 1, pattern,
++					      SGX_2D_ROP3_PATINVERT);
++			a->cur_x = img->dx;
++			a->cur_y = img->dy + first;
++			a->cur_w = img->width;
++			a->cur_h = last - first + 1;
++			a->cur_pat = pattern;
++			a->cur_on = true;
++		}
++	}
++	mutex_unlock(&a->lock);
++	return 0;
++}
++
++/* Copy a 1-bit image into the stage in the order the 2D reads it. Each row
++ * is padded to whole 32-bit words, the source address alignment. */
++static u32 atoll_stage_bitmap(struct atoll_fb *a, const u8 *data,
++			      unsigned width, unsigned height)
++{
++	unsigned pitch = DIV_ROUND_UP(width, 8);
++	unsigned spitch = ALIGN(pitch, 4);
++	u8 *dst = a->stage + ATOLL_STAGE_BITMAP;
++	unsigned y, x;
++
++	for (y = 0; y < height; y++) {
++		u8 *row = dst + y * spitch;
++
++		memset(row, 0, spitch);
++		for (x = 0; x < pitch; x++) {
++			u8 v = data[y * pitch + x];
++
++			switch (a->bits) {
++			case ATOLL_BITS_FBCON:
++				row[x] = v;
++				break;
++			case ATOLL_BITS_REV8:
++				row[x] = bitrev8(v);
++				break;
++			case ATOLL_BITS_SWAB32:
++				row[(x & ~3u) + 3 - (x & 3)] = v;
++				break;
++			}
++		}
++	}
++	return spitch;
++}
++
++/* Expand a staged 1-bit image to ARGB through the two-entry palette. */
++static void atoll_2d_mono(struct atoll_fb *a, u32 dst, unsigned w, unsigned h,
++			  u32 spitch, u32 fg, u32 bg)
++{
++	u32 *pal = (u32 *)a->stage;
++	u32 packet[11];
++
++	pal[0] = bg;
++	pal[1] = fg;
++	packet[0] = SGX_2D_FENCE_BH;
++	packet[1] = SGX_2D_DST_SURF_BH | SGX_2D_FMT_8888ARGB | a->stride;
++	packet[2] = dst;
++	packet[3] = SGX_2D_SRC_SURF_BH | SGX_2D_SRC_1_PAL | spitch;
++	packet[4] = a->stage_off + ATOLL_STAGE_BITMAP;
++	packet[5] = SGX_2D_SRC_PAL_BH | a->stage_off;
++	packet[6] = SGX_2D_SRC_OFF_BH;
++	packet[7] = SGX_2D_BLIT_BH | SGX_2D_BLIT_USE_PAT | SGX_2D_ROP3_SRCCOPY;
++	packet[8] = 0;
++	packet[9] = w << 12 | h;
++	packet[10] = SGX_2D_FLUSH_BH;
++	/* The stage is coherent (uncached) memory; make it visible first. */
++	wmb();
++	sgx_2d_submit_n(a, packet, ARRAY_SIZE(packet));
++}
++
++/* Expand one set bit (fbcon's leftmost pixel of a 32-pixel row) and see
++ * where the 2D puts it: that fixes the bit order or rules the path out. */
++static bool atoll_text_selftest(struct atoll_fb *a)
++{
++	u32 __iomem *p0 = (u32 __iomem *)((char __iomem *)a->fb + 0x3000);
++	const u32 fg = 0xff123456, bg = 0xff654321;
++	static const u8 one[4] = { 0x80, 0, 0, 0 };
++	u32 saved[33], got[33], spitch;
++	int i, at = -1;
++	bool clean = true;
++
++	for (i = 0; i < 33; i++) {
++		saved[i] = readl(p0 + i);
++		writel(0, p0 + i);
++	}
++	a->bits = ATOLL_BITS_FBCON;
++	mutex_lock(&a->lock);
++	spitch = atoll_stage_bitmap(a, one, 32, 1);
++	atoll_2d_mono(a, 0x3000, 32, 1, spitch, fg, bg);
++	mutex_unlock(&a->lock);
++	for (i = 0; i < 33; i++) {
++		got[i] = readl(p0 + i);
++		writel(saved[i], p0 + i);
++	}
++	for (i = 0; i < 32; i++) {
++		if (got[i] == fg && at < 0)
++			at = i;
++		else if (got[i] != bg)
++			clean = false;
++	}
++	if (got[32] != 0)
++		clean = false;
++	if (sgx_rd(a, SGX_BIF_INT_STAT)) {
++		dev_warn(a->dev, "2D text self-test faulted: %08x/%08x\n",
++			 sgx_rd(a, SGX_BIF_INT_STAT), sgx_rd(a, SGX_BIF_FAULT));
++		return false;
++	}
++	if (clean && at == 0)
++		a->bits = ATOLL_BITS_FBCON;
++	else if (clean && at == 7)
++		a->bits = ATOLL_BITS_REV8;
++	else if (clean && at == 24)
++		a->bits = ATOLL_BITS_SWAB32;
++	else {
++		dev_warn(a->dev, "2D text self-test: fg at %d, px0 %08x px1 %08x px32 %08x\n",
++			 at, got[0], got[1], got[32]);
++		return false;
++	}
++	return true;
++}
++
++static void atoll_copyarea(struct fb_info *info, const struct fb_copyarea *area)
++{
++	struct atoll_fb *a = info->par;
++	u32 bpp = info->var.bits_per_pixel / 8;
++	int sx = area->sx, sy = area->sy, dx = area->dx, dy = area->dy;
++	u32 direction, blit, packet[SGX_2D_PACKET_WORDS];
++
++	if (!a->sgx_ok || bpp != 4 || !area->width || !area->height ||
++	    !atoll_lock(a)) {
++		cfb_copyarea(info, area);
++		return;
++	}
++	/* Copy order of gma500's psb_accel_2d_copy_direction: an overlapping
++	 * copy must run from the far corner towards the near one. */
++	if (sx < dx)
++		direction = (sy < dy) ? 1 : 2;	/* BR2TL : TR2BL */
++	else
++		direction = (sy < dy) ? 3 : 0;	/* BL2TR : TL2BR */
++	if (direction == 1 || direction == 2) {
++		sx += area->width - 1;
++		dx += area->width - 1;
++	}
++	if (direction == 1 || direction == 3) {
++		sy += area->height - 1;
++		dy += area->height - 1;
++	}
++	blit = SGX_2D_BLIT_BH | SGX_2D_BLIT_USE_PAT | SGX_2D_ROP3_SRCCOPY |
++	       direction << SGX_2D_COPYORDER_SHIFT;
++	packet[0] = SGX_2D_FENCE_BH;
++	packet[1] = SGX_2D_DST_SURF_BH | SGX_2D_FMT_8888ARGB | a->stride;
++	packet[2] = dy * a->stride + dx * 4;
++	packet[3] = SGX_2D_SRC_SURF_BH | SGX_2D_FMT_8888ARGB | a->stride;
++	packet[4] = sy * a->stride + sx * 4;
++	packet[5] = SGX_2D_SRC_OFF_BH;
++	packet[6] = blit;
++	packet[7] = 0;
++	packet[8] = area->width << 12 | area->height;
++	packet[9] = SGX_2D_FLUSH_BH;
++
++	sgx_2d_submit(a, packet);
++	mutex_unlock(&a->lock);
++}
++
++static void atoll_fillrect(struct fb_info *info, const struct fb_fillrect *rect)
++{
++	struct atoll_fb *a = info->par;
++	u32 colour;
++
++	/* fb_fillrect passes a palette index for both ROPs. */
++	if (a->fill_ok && (rect->rop == ROP_COPY || rect->rop == ROP_XOR) &&
++	    rect->width && rect->height && rect->color < 16 && atoll_lock(a)) {
++		colour = ((u32 *)info->pseudo_palette)[rect->color] | 0xff000000;
++		atoll_2d_fill(a, rect->dy * a->stride + rect->dx * 4,
++			      rect->width, rect->height, colour,
++			      rect->rop == ROP_XOR ? SGX_2D_ROP3_PATINVERT :
++						    SGX_2D_ROP3_PATCOPY);
++		mutex_unlock(&a->lock);
++		return;
++	}
++	if (!atoll_lock(a)) {
++		cfb_fillrect(info, rect);
++		return;
++	}
++	if (a->sgx_ok)
++		sgx_2d_wait(a);
++	cfb_fillrect(info, rect);
++	mutex_unlock(&a->lock);
++}
++
++static void atoll_imageblit(struct fb_info *info, const struct fb_image *image)
++{
++	struct atoll_fb *a = info->par;
++	u32 *pp = info->pseudo_palette;
++	unsigned pitch = DIV_ROUND_UP(image->width, 8);
++
++	/* Console glyphs: 1-bit, palette colours, small enough for the stage.
++	 * The logo (8-bit and up) and the cursor in atomic context stay on the
++	 * CPU. */
++	if (a->text_ok && image->depth == 1 && image->width && image->height &&
++	    image->fg_color < 16 && image->bg_color < 16 &&
++	    ALIGN(pitch, 4) * image->height <= ATOLL_STAGE_MAX &&
++	    image->dx + image->width <= info->var.xres &&
++	    image->dy + image->height <= info->var.yres && atoll_lock(a)) {
++		u32 spitch = atoll_stage_bitmap(a, image->data, image->width,
++						image->height);
++
++		atoll_2d_mono(a, image->dy * a->stride + image->dx * 4,
++			      image->width, image->height, spitch,
++			      pp[image->fg_color] | 0xff000000,
++			      pp[image->bg_color] | 0xff000000);
++		mutex_unlock(&a->lock);
++		return;
++	}
++	if (!atoll_lock(a)) {
++		cfb_imageblit(info, image);
++		return;
++	}
++	if (a->sgx_ok)
++		sgx_2d_wait(a);
++	cfb_imageblit(info, image);
++	mutex_unlock(&a->lock);
++}
++
++static ssize_t atoll_write(struct fb_info *info, const char __user *buf,
++			   size_t count, loff_t *ppos)
++{
++	struct atoll_fb *a = info->par;
++	unsigned long total = info->fix.smem_len;
++	size_t done = 0;
++
++	if (*ppos >= total)
++		return 0;
++	if (count > total - *ppos)
++		count = total - *ppos;
++	mutex_lock(&a->lock);
++	if (a->sgx_ok)
++		sgx_2d_wait(a);
++	while (done < count) {
++		size_t n = count - done;
++		unsigned long left = total - (*ppos + done);
++		int ret;
++
++		if (n > left)
++			n = left;
++		if (n > PAGE_SIZE)
++			n = PAGE_SIZE;
++		ret = copy_from_user((char __iomem *)a->fb + *ppos + done,
++				     buf + done, n);
++		if (ret)
++			break;
++		done += n - ret;
++	}
++	mutex_unlock(&a->lock);
++	*ppos += done;
++	return done ? done : -EFAULT;
++}
++
++static ssize_t atoll_read(struct fb_info *info, char __user *buf,
++			  size_t count, loff_t *ppos)
++{
++	struct atoll_fb *a = info->par;
++	unsigned long total = info->fix.smem_len;
++	size_t done = 0;
++
++	if (*ppos >= total)
++		return 0;
++	if (count > total - *ppos)
++		count = total - *ppos;
++	mutex_lock(&a->lock);
++	if (a->sgx_ok)
++		sgx_2d_wait(a);
++	while (done < count) {
++		size_t n = count - done;
++		unsigned long left = total - (*ppos + done);
++		int ret;
++
++		if (n > left)
++			n = left;
++		if (n > PAGE_SIZE)
++			n = PAGE_SIZE;
++		ret = copy_to_user(buf + done,
++				   (char __iomem *)a->fb + *ppos + done, n);
++		if (ret)
++			break;
++		done += n - ret;
++	}
++	mutex_unlock(&a->lock);
++	*ppos += done;
++	return done ? done : -EFAULT;
++}
++
++/* fbcon draws text as 1-bit glyphs that cfb_imageblit colours through the
++ * pseudo palette; without it every glyph comes out black on black. */
++static int atoll_setcolreg(unsigned regno, unsigned red, unsigned green,
++			   unsigned blue, unsigned transp, struct fb_info *info)
++{
++	u32 *palette = info->pseudo_palette;
++
++	if (regno >= 16)
++		return -EINVAL;
++	palette[regno] = (red >> 8) << info->var.red.offset |
++			 (green >> 8) << info->var.green.offset |
++			 (blue >> 8) << info->var.blue.offset;
++	return 0;
++}
++
++static const struct fb_ops atoll_fb_ops = {
++	.owner		= THIS_MODULE,
++	.fb_setcolreg	= atoll_setcolreg,
++	.fb_read	= atoll_read,
++	.fb_write	= atoll_write,
++	.fb_fillrect	= atoll_fillrect,
++	.fb_copyarea	= atoll_copyarea,
++	.fb_imageblit	= atoll_imageblit,
++	.fb_cursor	= atoll_fb_cursor,
++};
++
++static int atoll_sgx_setup(struct atoll_fb *a)
++{
++	u32 id;
++	int ret;
++
++	/* Power and clock the block before anything reads it: the PMGR gates
++	 * for the GPU, then the SGX's own clock groups. */
++	writel(0x3ff, a->pmgr + 0x18);
++	writel(0x1ff, a->pmgr + 0x20);
++	msleep(1);
++	sgx_wr(a, SGX_CLKGATECTL, 0x11111111);
++	msleep(1);
++	id = sgx_rd(a, 0x0010);		/* CORE_ID */
++	if (id == 0x0bad0add || id == 0 || id == 0xffffffff ||
++	    id == 0x0005000b) {
++		dev_info(a->dev, "SGX not responding (%08x), CPU framebuffer only\n",
++			 id);
++		return -ENODEV;
++	}
++	a->pd_mem = dma_alloc_coherent(a->dev, SGX_PT_COUNT * SZ_4K,
++				      &a->pd_phys, GFP_KERNEL);
++	if (!a->pd_mem)
++		return -ENOMEM;
++	a->pd = a->pd_mem;
++	memset(a->pd, 0, SGX_PT_COUNT * SZ_4K);
++	ret = sgx_map_phys(a, a->phys, a->phys,
++			   DIV_ROUND_UP(a->size, PAGE_SIZE));
++	if (ret)
++		return ret;
++	/* The 2D touches its window base itself and the 16 MiB-aligned start
++	 * of it; a scratch page there keeps a stray access from faulting. */
++	ret = sgx_map_phys(a, a->phys & 0xff000000u, a->phys & 0xff000000u, 1);
++	if (ret)
++		return ret;
++	/* Glyph stage right behind the framebuffer; failing here only costs
++	 * the text path. */
++	a->stage = dma_alloc_coherent(a->dev, ATOLL_STAGE_SIZE, &a->stage_phys,
++				      GFP_KERNEL);
++	if (a->stage) {
++		a->stage_off = ALIGN(a->size, SZ_64K);
++		/* Also at the bare offset: should the 2D take the palette
++		 * address as absolute, it still hits a mapped page instead of
++		 * faulting (a BIF fault latches the SGX until reboot). */
++		if (sgx_map_phys(a, a->phys + a->stage_off, a->stage_phys,
++				 ATOLL_STAGE_SIZE / PAGE_SIZE) ||
++		    sgx_map_phys(a, a->stage_off, a->stage_phys,
++				 ATOLL_STAGE_SIZE / PAGE_SIZE)) {
++			dma_free_coherent(a->dev, ATOLL_STAGE_SIZE, a->stage,
++					  a->stage_phys);
++			a->stage = NULL;
++		}
++	}
++	ret = sgx_hw_init(a);
++	if (ret)
++		return ret;
++	dev_info(a->dev, "SGX 2D ready (%08x), copyarea on the GPU\n", id);
++	return 0;
++}
++
++static int atoll_fb_probe(struct platform_device *pdev)
++{
++	struct atoll_fb *a;
++	struct fb_info *info;
++	struct resource *res;
++	int ret;
++
++	a = devm_kzalloc(&pdev->dev, sizeof(*a), GFP_KERNEL);
++	if (!a)
++		return -ENOMEM;
++	a->dev = &pdev->dev;
++	mutex_init(&a->lock);
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "fb");
++	if (!res)
++		return -EINVAL;
++	a->phys = res->start;
++	a->size = resource_size(res);
++	a->fb = devm_ioremap_wc(&pdev->dev, a->phys, a->size);
++	if (!a->fb)
++		return -ENOMEM;
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sgx");
++	if (!res)
++		return -EINVAL;
++	a->sgx = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!a->sgx)
++		return -ENOMEM;
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmgr");
++	if (!res)
++		return -EINVAL;
++	a->pmgr = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!a->pmgr)
++		return -ENOMEM;
++
++	if (of_property_read_u32(pdev->dev.of_node, "stride", &a->stride))
++		a->stride = 2560;
++
++	info = framebuffer_alloc(0, &pdev->dev);
++	if (!info)
++		return -ENOMEM;
++	info->par = a;
++	a->info = info;
++	info->fbops = &atoll_fb_ops;
++	info->pseudo_palette = a->palette;
++	info->screen_base = (char __iomem *)a->fb;
++	info->screen_size = a->size;
++	info->fix.smem_start = a->phys;
++	info->fix.smem_len = a->size;
++	info->fix.line_length = a->stride;
++	info->fix.type = FB_TYPE_PACKED_PIXELS;
++	info->fix.visual = FB_VISUAL_TRUECOLOR;
++	strscpy(info->fix.id, "atoll-lcd", sizeof(info->fix.id));
++	info->var.xres = 640;
++	info->var.yres = 960;
++	info->var.xres_virtual = 640;
++	info->var.yres_virtual = 960;
++	of_property_read_u32(pdev->dev.of_node, "width", &info->var.xres);
++	of_property_read_u32(pdev->dev.of_node, "height", &info->var.yres);
++	info->var.xres_virtual = info->var.xres;
++	info->var.yres_virtual = info->var.yres;
++	info->var.bits_per_pixel = 32;
++	info->var.red.offset = 16;
++	info->var.red.length = 8;
++	info->var.green.offset = 8;
++	info->var.green.length = 8;
++	info->var.blue.offset = 0;
++	info->var.blue.length = 8;
++	info->var.transp.offset = 24;
++	info->var.transp.length = 8;
++	info->var.width = info->var.xres / 10;
++	info->var.height = info->var.yres / 10;
++
++	if (!atoll_sgx_setup(a) && atoll_sgx_selftest(a)) {
++		a->sgx_ok = true;
++		/* Let fbcon use the accelerated copyarea for scrolling. */
++		info->flags |= FBINFO_HWACCEL_COPYAREA;
++		dev_info(a->dev, "2D self-test passed\n");
++		if (atoll_fill_selftest(a)) {
++			a->fill_ok = true;
++			info->flags |= FBINFO_HWACCEL_FILLRECT;
++			dev_info(a->dev, "2D fill self-test passed, fillrect on the GPU\n");
++		}
++		if (a->fill_ok && atoll_cursor_selftest(a)) {
++			a->cursor_ok = true;
++			dev_info(a->dev, "2D XOR self-test passed, cursor on the GPU\n");
++		}
++		if (a->stage && atoll_text_selftest(a)) {
++			a->text_ok = true;
++			info->flags |= FBINFO_HWACCEL_IMAGEBLIT;
++			dev_info(a->dev, "2D text self-test passed (bit order %d), glyphs on the GPU\n",
++				 a->bits);
++		} else if (!atoll_sgx_selftest(a)) {
++			/* A bad glyph packet must not take the proven paths
++			 * down with it. */
++			a->sgx_ok = false;
++			a->fill_ok = false;
++			info->flags &= ~(FBINFO_HWACCEL_COPYAREA |
++					 FBINFO_HWACCEL_FILLRECT);
++			dev_warn(a->dev, "2D lost after the text self-test, CPU framebuffer only\n");
++		}
++	} else {
++		dev_info(a->dev, "2D self-test failed, CPU framebuffer only\n");
++	}
++	ret = register_framebuffer(info);
++	if (ret)
++		return ret;
++	platform_set_drvdata(pdev, a);
++	dev_info(a->dev, "atoll-lcd %ux%u stride %u at %08x, fb%d\n",
++		 info->var.xres, info->var.yres, a->stride, a->phys,
++		 info->node);
++	return 0;
++}
++
++static void atoll_fb_remove(struct platform_device *pdev)
++{
++	struct atoll_fb *a = platform_get_drvdata(pdev);
++
++	unregister_framebuffer(a->info);
++	framebuffer_release(a->info);
++}
++
++/* Before kexec or a restart: let the 2D finish and stop its memory traffic,
++ * since the next kernel reuses the RAM behind the SGX page tables. The
++ * console keeps drawing on the CPU until the jump. */
++static void atoll_fb_shutdown(struct platform_device *pdev)
++{
++	struct atoll_fb *a = platform_get_drvdata(pdev);
++
++	if (!a || !a->sgx_ok)
++		return;
++	mutex_lock(&a->lock);
++	sgx_2d_wait(a);
++	a->sgx_ok = false;
++	a->fill_ok = false;
++	a->text_ok = false;
++	sgx_wr(a, SGX_BIF_CTRL, SGX_BIF_CTRL_PAUSE);
++	mutex_unlock(&a->lock);
++}
++
++static const struct of_device_id atoll_fb_of_match[] = {
++	{ .compatible = "apple,atoll-lcd" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, atoll_fb_of_match);
++
++static struct platform_driver atoll_fb_driver = {
++	.probe = atoll_fb_probe,
++	.remove = atoll_fb_remove,
++	.shutdown = atoll_fb_shutdown,
++	.driver = {
++		.name = "atoll-lcd",
++		.of_match_table = atoll_fb_of_match,
++	},
++};
++module_platform_driver(atoll_fb_driver);
++
++MODULE_DESCRIPTION("iPhone 4 display framebuffer with SGX535 2D acceleration");
++MODULE_LICENSE("GPL");

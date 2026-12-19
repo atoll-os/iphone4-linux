@@ -1,0 +1,220 @@
+diff --git a/drivers/mmc/core/quirks.h b/drivers/mmc/core/quirks.h
+index c417ed34c..7660ebfe8 100644
+--- a/drivers/mmc/core/quirks.h
++++ b/drivers/mmc/core/quirks.h
+@@ -207,6 +207,11 @@ static const struct mmc_fixup __maybe_unused sdio_card_init_methods[] = {
+ 			      MMC_QUIRK_LENIENT_FN0 |
+ 			      MMC_QUIRK_BLKSZ_FOR_BYTE_MODE),
+ 
++	/* Apple's BCM4329: byte mode transfers longer than the function's block
++	 * size (64) fail with a CRC error; the core then uses blocks instead. */
++	SDIO_FIXUP(SDIO_VENDOR_ID_BROADCOM, SDIO_DEVICE_ID_BROADCOM_4329,
++		   add_quirk, MMC_QUIRK_BLKSZ_FOR_BYTE_MODE),
++
+ 	END_FIXUP
+ };
+ 
+diff --git a/drivers/mmc/core/sdio_cis.c b/drivers/mmc/core/sdio_cis.c
+index afaa6cab1..43c01cbe1 100644
+--- a/drivers/mmc/core/sdio_cis.c
++++ b/drivers/mmc/core/sdio_cis.c
+@@ -412,6 +412,15 @@ int sdio_read_func_cis(struct sdio_func *func)
+ 		func->device = func->card->cis.device;
+ 	}
+ 
++	/*
++	 * The FUNCE tuple carries the function's maximum block size. A few
++	 * chips (Apple's BCM4329) have no function CIS at all, which leaves
++	 * zero and makes byte mode transfer nothing: fall back to the 512
++	 * bytes every SDIO function supports.
++	 */
++	if (func->max_blksize == 0)
++		func->max_blksize = 512;
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+index 7232de1c0..9ba459143 100644
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -394,6 +394,15 @@ config MMC_SDHCI_PXAV2
+ 
+ 	  If unsure, say N.
+ 
++config MMC_SDHCI_S5L8930
++	tristate "SDHCI support on the Apple A4 (S5L8930)"
++	depends on MMC_SDHCI
++	depends on ARCH_S5L8930 || COMPILE_TEST
++	depends on OF
++	help
++	  The SDHCI host controller of the Apple A4 SoC (iPhone 4), with its
++	  PMGR clock gate. The WiFi chip sits on this bus.
++
+ config MMC_SDHCI_SPEAR
+ 	tristate "SDHCI support on ST SPEAr platform"
+ 	depends on MMC_SDHCI
+diff --git a/drivers/mmc/host/Makefile b/drivers/mmc/host/Makefile
+index 5057fea8a..549e0cf0b 100644
+--- a/drivers/mmc/host/Makefile
++++ b/drivers/mmc/host/Makefile
+@@ -21,6 +21,7 @@ obj-$(CONFIG_MMC_SDHCI_PXAV2)	+= sdhci-pxav2.o
+ obj-$(CONFIG_MMC_SDHCI_S3C)	+= sdhci-s3c.o
+ obj-$(CONFIG_MMC_SDHCI_F_SDH30)	+= sdhci_f_sdh30.o
+ obj-$(CONFIG_MMC_SDHCI_MILBEAUT)	+= sdhci-milbeaut.o
++obj-$(CONFIG_MMC_SDHCI_S5L8930)	+= sdhci-s5l8930.o
+ obj-$(CONFIG_MMC_SDHCI_SPEAR)	+= sdhci-spear.o
+ obj-$(CONFIG_MMC_SDHCI_AM654)	+= sdhci_am654.o
+ obj-$(CONFIG_MMC_WBSD)		+= wbsd.o
+diff --git a/drivers/mmc/host/sdhci-s5l8930.c b/drivers/mmc/host/sdhci-s5l8930.c
+new file mode 100644
+index 000000000..bdfdf2317
+--- /dev/null
++++ b/drivers/mmc/host/sdhci-s5l8930.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * SDHCI host controller of the Apple A4 (S5L8930), as in the iPhone 4.
++ *
++ * The block is a standard SDHCI - openiBoot's plat-a4/sdio.h lists the same
++ * register map - so the SDHCI core does the transfers. This driver only
++ * enables the controller's PMGR clock gate, which the bootloader leaves off,
++ * and hands the host over. The WiFi chip (Broadcom BCM4329) is the card on
++ * this bus.
++ *
++ * PMGR gate registers: the low nibble is the requested state, bits 4-7 are
++ * the actual one (openiBoot plat-a4 clock.c).
++ */
++
++#include <linux/io.h>
++#include <linux/mmc/host.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include "sdhci.h"
++
++static bool pio;
++module_param(pio, bool, 0444);
++MODULE_PARM_DESC(pio, "debug: no DMA, move data by PIO");
++static bool one_bit;
++module_param(one_bit, bool, 0444);
++MODULE_PARM_DESC(one_bit, "debug: 1-bit bus");
++static uint fmax = 12000000;
++module_param(fmax, uint, 0444);
++MODULE_PARM_DESC(fmax, "debug: maximum SD clock in Hz");
++static bool hs;
++module_param(hs, bool, 0444);
++MODULE_PARM_DESC(hs, "debug: set the high speed bit");
++
++struct s5l8930_sdhci {
++	void __iomem *pmgr;
++};
++
++static void s5l8930_gate_on(void __iomem *pmgr)
++{
++	u32 value = readl(pmgr);
++
++	writel(value | 0xf, pmgr);
++	while ((readl(pmgr) & 0xf) != ((readl(pmgr) >> 4) & 0xf))
++		cpu_relax();
++}
++
++/* Without high speed the core asks for a 0 Hz clock on a powered card, and
++ * the A4 then never sends CMD5 (found by the n90-wifi reference). */
++static void s5l8930_sdhci_set_clock(struct sdhci_host *host, unsigned int clock)
++{
++	if (!clock && host->mmc->ios.power_mode == MMC_POWER_ON && host->mmc->f_max)
++		clock = host->mmc->f_max;
++	sdhci_set_clock(host, clock);
++}
++
++static const struct sdhci_ops s5l8930_sdhci_ops = {
++	.set_clock = s5l8930_sdhci_set_clock,
++	.set_bus_width = sdhci_set_bus_width,
++	.reset = sdhci_reset,
++	.set_uhs_signaling = sdhci_set_uhs_signaling,
++};
++
++static int s5l8930_sdhci_probe(struct platform_device *pdev)
++{
++	struct s5l8930_sdhci *priv;
++	struct sdhci_host *host;
++	int ret;
++
++	host = sdhci_alloc_host(&pdev->dev, sizeof(*priv));
++	if (IS_ERR(host))
++		return PTR_ERR(host);
++	priv = sdhci_priv(host);
++
++	host->ioaddr = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(host->ioaddr))
++		return PTR_ERR(host->ioaddr);
++	priv->pmgr = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(priv->pmgr))
++		return PTR_ERR(priv->pmgr);
++	s5l8930_gate_on(priv->pmgr);
++
++	host->hw_name = "s5l8930-sdhci";
++	host->ops = &s5l8930_sdhci_ops;
++	host->irq = platform_get_irq(pdev, 0);
++	if (host->irq < 0)
++		return host->irq;
++	host->quirks = SDHCI_QUIRK_BROKEN_ADMA;
++	if (pio)
++		host->quirks |= SDHCI_QUIRK_BROKEN_DMA;
++	host->quirks2 = SDHCI_QUIRK2_NO_1_8_V;
++	if (device_property_read_u32(&pdev->dev, "clock-frequency",
++				     &host->max_clk))
++		host->max_clk = 51300000;	/* openiBoot's SDIO base clock */
++
++	/* No regulator in the device tree: the WiFi module runs from the
++	 * always-on 3.3 V rail, so advertise it or the core never powers the
++	 * bus and no command is sent. */
++	if (!host->mmc->ocr_avail)
++		host->mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34;
++
++	ret = sdhci_setup_host(host);
++	if (ret)
++		return ret;
++	/* The BCM4329 is a 2.4 GHz chip on a short bus; 25 MHz is plenty and
++	 * the reference found higher rates unreliable. */
++	if (host->mmc->f_max > fmax)
++		host->mmc->f_max = fmax;
++	if (one_bit)
++		host->mmc->caps &= ~MMC_CAP_4_BIT_DATA;
++	if (!hs)
++		host->mmc->caps &= ~MMC_CAP_SD_HIGHSPEED;
++	ret = __sdhci_add_host(host);
++	if (ret) {
++		sdhci_cleanup_host(host);
++		return ret;
++	}
++	platform_set_drvdata(pdev, host);
++	return 0;
++}
++
++static void s5l8930_sdhci_remove(struct platform_device *pdev)
++{
++	struct sdhci_host *host = platform_get_drvdata(pdev);
++
++	sdhci_remove_host(host, 0);
++}
++
++static const struct of_device_id s5l8930_sdhci_of_match[] = {
++	{ .compatible = "apple,s5l8930-sdhci" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s5l8930_sdhci_of_match);
++
++static struct platform_driver s5l8930_sdhci_driver = {
++	.probe = s5l8930_sdhci_probe,
++	.remove = s5l8930_sdhci_remove,
++	.driver = {
++		.name = "sdhci-s5l8930",
++		.of_match_table = s5l8930_sdhci_of_match,
++	},
++};
++module_platform_driver(s5l8930_sdhci_driver);
++
++MODULE_DESCRIPTION("Apple A4 (S5L8930) SDHCI controller");
++MODULE_LICENSE("GPL");

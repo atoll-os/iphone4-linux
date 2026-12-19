@@ -1,0 +1,348 @@
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index e43abb322..83e4d17f0 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -654,6 +654,14 @@ config GPIO_SAMA5D2_PIOBU
+ 	  The difference from regular GPIOs is that they
+ 	  maintain their value during backup/self-refresh.
+ 
++config GPIO_S5L8930
++	tristate "Apple A4 / Samsung S5L8930 GPIO support"
++	depends on OF_GPIO
++	select GPIOLIB_IRQCHIP
++	help
++	  Say yes here to support the GPIO controller on the Apple A4
++	  (Samsung S5L8930) SoC used in the iPhone 4.
++
+ config GPIO_SIFIVE
+ 	tristate "SiFive GPIO support"
+ 	depends on OF_GPIO
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index 379f55e9e..a4c738f4f 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -157,6 +157,7 @@ obj-$(CONFIG_ARCH_SA1100)		+= gpio-sa1100.o
+ obj-$(CONFIG_GPIO_SAMA5D2_PIOBU)	+= gpio-sama5d2-piobu.o
+ obj-$(CONFIG_GPIO_SCH311X)		+= gpio-sch311x.o
+ obj-$(CONFIG_GPIO_SCH)			+= gpio-sch.o
++obj-$(CONFIG_GPIO_S5L8930)		+= gpio-s5l8930.o
+ obj-$(CONFIG_GPIO_SIFIVE)		+= gpio-sifive.o
+ obj-$(CONFIG_GPIO_SIM)			+= gpio-sim.o
+ obj-$(CONFIG_GPIO_SIOX)			+= gpio-siox.o
+diff --git a/drivers/gpio/gpio-s5l8930.c b/drivers/gpio/gpio-s5l8930.c
+new file mode 100644
+index 000000000..f384814c6
+--- /dev/null
++++ b/drivers/gpio/gpio-s5l8930.c
+@@ -0,0 +1,311 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * GPIO driver for the Apple A4 / Samsung S5L8930.
++ *
++ * The controller is unusual: it maps one 32-bit register per pin instead of
++ * one register per port, so a flat pin index is (port * 8 + pin) and its
++ * register lives at base + index * 4. Bit 0 is the pin level, bit 1 the
++ * direction (1 = output); the remaining bits are a mode field shared with the
++ * pin's alternate function. The mode values below are taken from openiBoot's
++ * plat-a4/gpio.c, which drives the same pins (buttons on port 0, pins 0..4).
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/gpio/driver.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqdomain.h>
++
++#define S5L8930_GPIO_PINS_PER_PORT	8
++#define S5L8930_GPIO_PORTS		22	/* port 0x16 is the SPI block */
++#define S5L8930_GPIO_NGPIO		(S5L8930_GPIO_PINS_PER_PORT * S5L8930_GPIO_PORTS)
++
++#define S5L8930_GPIO_LEVEL		BIT(0)
++#define S5L8930_GPIO_DIR		BIT(1)
++#define S5L8930_GPIO_MODE_MASK		0x27e
++#define S5L8930_GPIO_MODE_INPUT		0x210
++#define S5L8930_GPIO_MODE_OUTPUT		0x212
++
++/*
++ * Interrupt block, from openiBoot's plat-a4/gpio.c: per pin a mode field in
++ * the pin register above (bits 3..1 select edge/level and polarity), and per
++ * group of 32 pins one enable/disable/status register. Enable and disable are
++ * write-one strobes whose reads do not return the enabled lines, so the
++ * driver keeps that state itself. The group status latches and is cleared by
++ * writing the bit back.
++ */
++#define S5L8930_GPIO_IRQ_GROUPS		7
++#define S5L8930_GPIO_IRQ_ENABLE		0x840
++#define S5L8930_GPIO_IRQ_DISABLE		0x800
++#define S5L8930_GPIO_IRQ_STATUS		0x880
++
++#define S5L8930_GPIO_IRQ_MODE_MASK	0x0e
++#define S5L8930_GPIO_IRQ_ARM		BIT(9)
++
++struct s5l8930_gpio {
++	struct gpio_chip chip;
++	void __iomem *regs;
++	struct irq_chip irq_chip;
++	u32 enabled[S5L8930_GPIO_IRQ_GROUPS];
++};
++
++static inline struct s5l8930_gpio *to_s5l8930_gpio(struct gpio_chip *chip)
++{
++	return container_of(chip, struct s5l8930_gpio, chip);
++}
++
++static inline void __iomem *s5l8930_gpio_reg(struct s5l8930_gpio *gpio,
++					    unsigned int offset)
++{
++	return gpio->regs + offset * sizeof(u32);
++}
++
++static int s5l8930_gpio_get(struct gpio_chip *chip, unsigned int offset)
++{
++	struct s5l8930_gpio *gpio = to_s5l8930_gpio(chip);
++
++	return readl(s5l8930_gpio_reg(gpio, offset)) & S5L8930_GPIO_LEVEL;
++}
++
++static int s5l8930_gpio_set(struct gpio_chip *chip, unsigned int offset, int value)
++{
++	struct s5l8930_gpio *gpio = to_s5l8930_gpio(chip);
++	void __iomem *reg = s5l8930_gpio_reg(gpio, offset);
++	u32 val = readl(reg) & ~S5L8930_GPIO_LEVEL;
++
++	if (value)
++		val |= S5L8930_GPIO_LEVEL;
++	writel(val, reg);
++	return 0;
++}
++
++static int s5l8930_gpio_direction_input(struct gpio_chip *chip, unsigned int offset)
++{
++	struct s5l8930_gpio *gpio = to_s5l8930_gpio(chip);
++	void __iomem *reg = s5l8930_gpio_reg(gpio, offset);
++	u32 val = readl(reg);
++
++	val = (val & ~S5L8930_GPIO_MODE_MASK) | S5L8930_GPIO_MODE_INPUT;
++	writel(val, reg);
++	return 0;
++}
++
++static int s5l8930_gpio_direction_output(struct gpio_chip *chip,
++					unsigned int offset, int value)
++{
++	struct s5l8930_gpio *gpio = to_s5l8930_gpio(chip);
++	void __iomem *reg = s5l8930_gpio_reg(gpio, offset);
++	u32 val = readl(reg);
++
++	val = (val & ~S5L8930_GPIO_MODE_MASK) | S5L8930_GPIO_MODE_OUTPUT;
++	val = (val & ~S5L8930_GPIO_LEVEL) | (value ? S5L8930_GPIO_LEVEL : 0);
++	writel(val, reg);
++	return 0;
++}
++
++static int s5l8930_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
++{
++	struct s5l8930_gpio *gpio = to_s5l8930_gpio(chip);
++	u32 val = readl(s5l8930_gpio_reg(gpio, offset));
++
++	/*
++	 * Once the pin is armed for interrupts, bit 1 is the trigger
++	 * polarity rather than the direction, and an interrupt line is an
++	 * input either way.
++	 */
++	if (val & S5L8930_GPIO_IRQ_MODE_MASK)
++		return GPIO_LINE_DIRECTION_IN;
++	if (val & S5L8930_GPIO_DIR)
++		return GPIO_LINE_DIRECTION_OUT;
++	return GPIO_LINE_DIRECTION_IN;
++}
++
++static void s5l8930_gpio_irq_mask(struct irq_data *d)
++{
++	struct s5l8930_gpio *gpio = irq_data_get_irq_chip_data(d);
++	unsigned int group = d->hwirq / 32;
++	u32 bit = BIT(d->hwirq % 32);
++
++
++	writel(bit, gpio->regs + S5L8930_GPIO_IRQ_DISABLE + group * 4);
++	gpio->enabled[group] &= ~bit;
++	gpiochip_disable_irq(&gpio->chip, d->hwirq);
++}
++
++static void s5l8930_gpio_irq_unmask(struct irq_data *d)
++{
++	struct s5l8930_gpio *gpio = irq_data_get_irq_chip_data(d);
++	unsigned int group = d->hwirq / 32;
++	u32 bit = BIT(d->hwirq % 32);
++
++
++	gpiochip_enable_irq(&gpio->chip, d->hwirq);
++	gpio->enabled[group] |= bit;
++	writel(gpio->enabled[group],
++	       gpio->regs + S5L8930_GPIO_IRQ_ENABLE + group * 4);
++}
++
++static void s5l8930_gpio_irq_ack(struct irq_data *d)
++{
++	struct s5l8930_gpio *gpio = irq_data_get_irq_chip_data(d);
++
++
++	writel(BIT(d->hwirq % 32),
++	       gpio->regs + S5L8930_GPIO_IRQ_STATUS + (d->hwirq / 32) * 4);
++}
++
++/*
++ * The mode values come from openiBoot's gpio_register_interrupt(): 1 selects
++ * edge (the second argument is then the polarity), 0 selects level.
++ */
++static int s5l8930_gpio_irq_set_type(struct irq_data *d, unsigned int type)
++{
++	struct s5l8930_gpio *gpio = irq_data_get_irq_chip_data(d);
++	void __iomem *reg = s5l8930_gpio_reg(gpio, d->hwirq);
++	u32 val = readl(reg);
++	u32 mode;
++
++
++	switch (type & IRQ_TYPE_SENSE_MASK) {
++	case IRQ_TYPE_EDGE_RISING:
++		mode = 0x4;
++		irq_set_handler_locked(d, handle_edge_irq);
++		break;
++	case IRQ_TYPE_EDGE_FALLING:
++		mode = 0x6;
++		irq_set_handler_locked(d, handle_edge_irq);
++		break;
++	case IRQ_TYPE_EDGE_BOTH:
++		mode = 0xc;
++		irq_set_handler_locked(d, handle_edge_irq);
++		break;
++	case IRQ_TYPE_LEVEL_HIGH:
++		mode = 0x8;
++		irq_set_handler_locked(d, handle_level_irq);
++		break;
++	case IRQ_TYPE_LEVEL_LOW:
++		mode = 0xa;
++		irq_set_handler_locked(d, handle_level_irq);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	writel((val & ~S5L8930_GPIO_IRQ_MODE_MASK) | mode | S5L8930_GPIO_IRQ_ARM,
++	       reg);
++	return 0;
++}
++
++static const struct irq_chip s5l8930_gpio_irq_chip = {
++	.name		= "s5l8930-gpio",
++	.irq_mask	= s5l8930_gpio_irq_mask,
++	.irq_unmask	= s5l8930_gpio_irq_unmask,
++	.irq_ack	= s5l8930_gpio_irq_ack,
++	.irq_set_type	= s5l8930_gpio_irq_set_type,
++	.flags		= IRQCHIP_SKIP_SET_WAKE | IRQCHIP_IMMUTABLE,
++	GPIOCHIP_IRQ_RESOURCE_HELPERS,
++};
++
++static void s5l8930_gpio_irq_handler(struct irq_desc *desc)
++{
++	struct s5l8930_gpio *gpio = irq_desc_get_handler_data(desc);
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++	unsigned int group;
++
++
++	chained_irq_enter(chip, desc);
++	for (group = 0; group < S5L8930_GPIO_IRQ_GROUPS; group++) {
++		unsigned long status = readl(gpio->regs + S5L8930_GPIO_IRQ_STATUS +
++				   group * 4);
++		unsigned int bit;
++
++		for_each_set_bit(bit, &status, 32) {
++			if (!(gpio->enabled[group] & BIT(bit))) {
++				/* Latched while masked: edge semantics keep
++				 * it pending in the irq core instead, so just
++				 * drop a stale latch of an unused line.
++				 */
++				writel(BIT(bit), gpio->regs +
++				       S5L8930_GPIO_IRQ_STATUS + group * 4);
++				continue;
++			}
++					generic_handle_domain_irq(gpio->chip.irq.domain,
++						 group * 32 + bit);
++				}
++	}
++	chained_irq_exit(chip, desc);
++}
++
++static const struct gpio_chip s5l8930_gpio_template = {
++	.label			= "s5l8930-gpio",
++	.owner			= THIS_MODULE,
++	.request		= gpiochip_generic_request,
++	.free			= gpiochip_generic_free,
++	.get_direction		= s5l8930_gpio_get_direction,
++	.direction_input	= s5l8930_gpio_direction_input,
++	.direction_output	= s5l8930_gpio_direction_output,
++	.get			= s5l8930_gpio_get,
++	.set			= s5l8930_gpio_set,
++	.base			= -1,
++	.ngpio			= S5L8930_GPIO_NGPIO,
++	.can_sleep		= false,
++};
++
++static int s5l8930_gpio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct gpio_irq_chip *girq;
++	struct s5l8930_gpio *gpio;
++	int irq;
++
++	gpio = devm_kzalloc(dev, sizeof(*gpio), GFP_KERNEL);
++	if (!gpio)
++		return -ENOMEM;
++
++	gpio->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(gpio->regs))
++		return PTR_ERR(gpio->regs);
++
++	gpio->chip = s5l8930_gpio_template;
++	gpio->chip.parent = dev;
++
++	girq = &gpio->chip.irq;
++	gpio->irq_chip = s5l8930_gpio_irq_chip;
++	girq->chip = &gpio->irq_chip;
++	girq->handler = handle_bad_irq;
++	girq->default_type = IRQ_TYPE_NONE;
++	/* The interrupt block is one line on a VIC, chained. */
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	girq->parents = devm_kcalloc(dev, 1, sizeof(*girq->parents),
++				    GFP_KERNEL);
++	if (!girq->parents)
++		return -ENOMEM;
++	girq->parents[0] = irq;
++	girq->num_parents = 1;
++	girq->parent_handler = s5l8930_gpio_irq_handler;
++	girq->parent_handler_data = gpio;
++
++	return devm_gpiochip_add_data(dev, &gpio->chip, gpio);
++}
++
++static const struct of_device_id s5l8930_gpio_of_match[] = {
++	{ .compatible = "apple,s5l8930-gpio" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s5l8930_gpio_of_match);
++
++static struct platform_driver s5l8930_gpio_driver = {
++	.probe	= s5l8930_gpio_probe,
++	.driver = {
++		.name		= "s5l8930-gpio",
++		.of_match_table	= s5l8930_gpio_of_match,
++	},
++};
++module_platform_driver(s5l8930_gpio_driver);
++
++MODULE_DESCRIPTION("Apple A4 / Samsung S5L8930 GPIO driver");
++MODULE_LICENSE("GPL");

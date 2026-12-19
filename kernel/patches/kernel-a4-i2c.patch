@@ -1,0 +1,721 @@
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index 070d014fd..ad679ded5 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -1119,6 +1119,13 @@ config I2C_S3C2410
+ 	  Say Y here to include support for I2C controller in the
+ 	  Samsung SoCs (S3C, S5Pv210, Exynos).
+ 
++config I2C_S5L8930
++	tristate "Apple A4 (S5L8930) I2C controller"
++	depends on ARCH_S5L8930 || COMPILE_TEST
++	help
++	  The I2C buses of the Apple A4 SoC in the iPhone 4, which carry the
++	  PMU and the sensors. Polled; the bootloader leaves the clocks on.
++
+ config I2C_SH7760
+ 	tristate "Renesas SH7760 I2C Controller"
+ 	depends on CPU_SUBTYPE_SH7760
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index 04db855fd..44d81d6f1 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -105,6 +105,7 @@ obj-$(CONFIG_I2C_RIIC)		+= i2c-riic.o
+ obj-$(CONFIG_I2C_RK3X)		+= i2c-rk3x.o
+ obj-$(CONFIG_I2C_RTL9300)	+= i2c-rtl9300.o
+ obj-$(CONFIG_I2C_RZV2M)		+= i2c-rzv2m.o
++obj-$(CONFIG_I2C_S5L8930)	+= i2c-s5l8930.o
+ obj-$(CONFIG_I2C_S3C2410)	+= i2c-s3c2410.o
+ obj-$(CONFIG_I2C_SH7760)	+= i2c-sh7760.o
+ obj-$(CONFIG_I2C_SH_MOBILE)	+= i2c-sh_mobile.o
+diff --git a/drivers/i2c/busses/i2c-s5l8930.c b/drivers/i2c/busses/i2c-s5l8930.c
+new file mode 100644
+index 000000000..335192ca3
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-s5l8930.c
+@@ -0,0 +1,183 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * I2C controller of the Apple A4 (S5L8930), as in the iPhone 4.
++ *
++ * The block is not Samsung's s3c2410 layout. The controller always sends a
++ * one-byte register pointer before the data, so it takes either one write
++ * message (register + data) or a write of the register followed by a read.
++ * Layout from openiBoot's plat-a4/i2c.c, verified on hardware with a /dev/mem
++ * probe; the done bit (status bit 4) was found by polling.
++ *
++ * The bus clock gate is left on by the bootloader; this driver does not
++ * touch the PMGR. It polls instead of using the interrupt, which is enough
++ * for the handful of register accesses the PMU and sensors need.
++ */
++
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define A4_I2C_ADDR	0x00	/* 7-bit slave address */
++#define A4_I2C_CFG0	0x08
++#define A4_I2C_STATUS	0x0c	/* write the value back to clear it */
++#define A4_I2C_REG	0x10	/* register pointer sent first */
++#define A4_I2C_ZERO	0x14
++#define A4_I2C_LEN	0x18
++#define A4_I2C_FIFO	0x20
++#define A4_I2C_START	0x24
++
++#define A4_I2C_DONE	BIT(4)
++#define A4_I2C_ERROR	BIT(5)
++#define A4_I2C_GO	BIT(2)
++#define A4_I2C_WRITE	BIT(0)
++
++#define A4_I2C_MAX_LEN	0x80
++#define A4_I2C_TIMEOUT_US	50000
++
++struct a4_i2c {
++	struct i2c_adapter adap;
++	struct device *dev;
++	void __iomem *base;
++	u8 last_reg;	/* pointer set by the last write, for bare reads */
++};
++
++static int a4_i2c_run(struct a4_i2c *i2c, u16 addr, u8 reg, u8 *data,
++		      unsigned int len, bool write)
++{
++	unsigned int i;
++	u32 status;
++	int ret;
++
++	i2c->last_reg = reg;
++	status = readl(i2c->base + A4_I2C_STATUS);
++	if (status)
++		writel(status, i2c->base + A4_I2C_STATUS);
++	writel(addr, i2c->base + A4_I2C_ADDR);
++	writel(0, i2c->base + A4_I2C_ZERO);
++	writel(reg, i2c->base + A4_I2C_REG);
++	writel(len, i2c->base + A4_I2C_LEN);
++	if (write)
++		for (i = 0; i < len; i++)
++			writel(data[i], i2c->base + A4_I2C_FIFO);
++	writel(A4_I2C_GO | (write ? A4_I2C_WRITE : 0), i2c->base + A4_I2C_START);
++
++	ret = readl_poll_timeout(i2c->base + A4_I2C_STATUS, status,
++				 status & (A4_I2C_DONE | A4_I2C_ERROR), 10,
++				 A4_I2C_TIMEOUT_US);
++	if (!ret && !(status & A4_I2C_ERROR) && !write)
++		for (i = 0; i < len; i++)
++			data[i] = readl(i2c->base + A4_I2C_FIFO);
++	writel(status, i2c->base + A4_I2C_STATUS);
++	if (ret) {
++		dev_dbg(i2c->dev, "addr %02x reg %02x: timeout, status %08x\n",
++			addr, reg, status);
++		return -ETIMEDOUT;
++	}
++	if (status & A4_I2C_ERROR)
++		return -ENXIO;
++	return 0;
++}
++
++static int a4_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
++{
++	struct a4_i2c *i2c = i2c_get_adapdata(adap);
++	int ret;
++
++	/* register + data in one write */
++	if (num == 1 && !(msgs[0].flags & I2C_M_RD) && msgs[0].len >= 2) {
++		ret = a4_i2c_run(i2c, msgs[0].addr, msgs[0].buf[0],
++				 msgs[0].buf + 1, msgs[0].len - 1, true);
++		return ret ? ret : 1;
++	}
++	/* bare register write (no data), as old tools do before a read. The
++	 * controller does not complete a transfer with no data, so a timeout
++	 * just remembers the pointer - the read after it resends it anyway. */
++	if (num == 1 && !(msgs[0].flags & I2C_M_RD) && msgs[0].len == 1) {
++		ret = a4_i2c_run(i2c, msgs[0].addr, msgs[0].buf[0], NULL, 0, true);
++		return ret == -ETIMEDOUT || !ret ? 1 : ret;
++	}
++	/* bare read: the controller resends the pointer from the last write */
++	if (num == 1 && (msgs[0].flags & I2C_M_RD)) {
++		ret = a4_i2c_run(i2c, msgs[0].addr, i2c->last_reg, msgs[0].buf,
++				 msgs[0].len, false);
++		return ret ? ret : 1;
++	}
++	/* register pointer, then read */
++	if (num == 2 && !(msgs[0].flags & I2C_M_RD) && msgs[0].len == 1 &&
++	    (msgs[1].flags & I2C_M_RD) && msgs[0].addr == msgs[1].addr) {
++		ret = a4_i2c_run(i2c, msgs[1].addr, msgs[0].buf[0],
++				 msgs[1].buf, msgs[1].len, false);
++		return ret ? ret : 2;
++	}
++	return -EOPNOTSUPP;
++}
++
++static u32 a4_i2c_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C |
++	       (I2C_FUNC_SMBUS_EMUL & ~(I2C_FUNC_SMBUS_QUICK |
++					I2C_FUNC_SMBUS_WRITE_BYTE |
++					I2C_FUNC_SMBUS_READ_BYTE));
++}
++
++static const struct i2c_algorithm a4_i2c_algo = {
++	.xfer = a4_i2c_xfer,
++	.functionality = a4_i2c_func,
++};
++
++static const struct i2c_adapter_quirks a4_i2c_quirks = {
++	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN,
++	.max_comb_1st_msg_len = 1,
++	.max_read_len = A4_I2C_MAX_LEN,
++	.max_write_len = A4_I2C_MAX_LEN + 1,
++};
++
++static int a4_i2c_probe(struct platform_device *pdev)
++{
++	struct a4_i2c *i2c;
++
++	i2c = devm_kzalloc(&pdev->dev, sizeof(*i2c), GFP_KERNEL);
++	if (!i2c)
++		return -ENOMEM;
++	i2c->dev = &pdev->dev;
++	i2c->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i2c->base))
++		return PTR_ERR(i2c->base);
++
++	/* openiBoot's init values; harmless if already set. */
++	writel(0x30, i2c->base + A4_I2C_CFG0);
++	writel(readl(i2c->base + A4_I2C_STATUS), i2c->base + A4_I2C_STATUS);
++
++	i2c->adap.owner = THIS_MODULE;
++	i2c->adap.algo = &a4_i2c_algo;
++	i2c->adap.quirks = &a4_i2c_quirks;
++	i2c->adap.dev.parent = &pdev->dev;
++	i2c->adap.dev.of_node = pdev->dev.of_node;
++	i2c->adap.nr = -1;
++	strscpy(i2c->adap.name, dev_name(&pdev->dev), sizeof(i2c->adap.name));
++	i2c_set_adapdata(&i2c->adap, i2c);
++	platform_set_drvdata(pdev, i2c);
++	return devm_i2c_add_adapter(&pdev->dev, &i2c->adap);
++}
++
++static const struct of_device_id a4_i2c_of_match[] = {
++	{ .compatible = "apple,s5l8930-i2c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, a4_i2c_of_match);
++
++static struct platform_driver a4_i2c_driver = {
++	.probe = a4_i2c_probe,
++	.driver = {
++		.name = "i2c-s5l8930",
++		.of_match_table = a4_i2c_of_match,
++	},
++};
++module_platform_driver(a4_i2c_driver);
++
++MODULE_DESCRIPTION("Apple A4 (S5L8930) I2C controller");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/iio/adc/Kconfig b/drivers/iio/adc/Kconfig
+index 6de2abad0..76b57c99d 100644
+--- a/drivers/iio/adc/Kconfig
++++ b/drivers/iio/adc/Kconfig
+@@ -9,6 +9,12 @@ menu "Analog to digital converters"
+ config IIO_ADC_HELPER
+ 	tristate
+ 
++config APPLE_A4_PMU_ADC
++	tristate "iPhone 4 PMU ADC"
++	depends on MFD_APPLE_A4_PMU
++	help
++	  The 16-input ADC of the iPhone 4 PMU, as raw IIO voltage channels.
++
+ config AB8500_GPADC
+ 	bool "ST-Ericsson AB8500 GPADC driver"
+ 	depends on AB8500_CORE && REGULATOR_AB8500
+diff --git a/drivers/iio/adc/Makefile b/drivers/iio/adc/Makefile
+index 1c6ca5fd4..1fff88528 100644
+--- a/drivers/iio/adc/Makefile
++++ b/drivers/iio/adc/Makefile
+@@ -6,6 +6,7 @@
+ obj-$(CONFIG_IIO_ADC_HELPER) += industrialio-adc.o
+ 
+ # When adding new entries keep the list in alphabetical order
++obj-$(CONFIG_APPLE_A4_PMU_ADC) += apple-a4-pmu-adc.o
+ obj-$(CONFIG_AB8500_GPADC) += ab8500-gpadc.o
+ obj-$(CONFIG_AD_SIGMA_DELTA) += ad_sigma_delta.o
+ obj-$(CONFIG_AD4000) += ad4000.o
+diff --git a/drivers/iio/adc/apple-a4-pmu-adc.c b/drivers/iio/adc/apple-a4-pmu-adc.c
+new file mode 100644
+index 000000000..d1f204861
+--- /dev/null
++++ b/drivers/iio/adc/apple-a4-pmu-adc.c
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ADC of the iPhone 4 PMU: 16 multiplexed inputs, 12 bits each.
++ *
++ * Sequence from openiBoot's plat-a4 pmu.c (query_adc), verified on hardware:
++ * select the input with bit 4 set in MUXSEL, wait for bit 5 in the status
++ * register, read the result from two registers, deselect. Input 3 needs bit 5
++ * in MUXSEL and 80 ms to settle first.
++ *
++ * openiBoot names input 6 (USB charger detect) and nothing else. Input 0
++ * tracks the load like the battery voltage, but its scale is not known: the
++ * optional "apple,mv-per-lsb" property adds a SCALE attribute once one
++ * measurement calibrates it. Without it the channels stay raw.
++ */
++
++#include <linux/delay.h>
++#include <linux/iio/iio.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#define PMU_ADC_STATUS		0x02
++#define PMU_ADC_READY		BIT(5)
++#define PMU_ADC_MUXSEL		0x30
++#define PMU_ADC_START		BIT(4)
++#define PMU_ADC_MUX3_BIAS	BIT(5)
++#define PMU_ADC_VALUE		0x31
++#define PMU_ADC_INPUTS		16
++#define PMU_ADC_TIMEOUT_US	50000
++
++struct a4_adc {
++	struct regmap *map;
++	struct mutex lock;	/* one conversion at a time */
++	u32 mv_per_lsb;		/* 0 = uncalibrated, raw only */
++};
++
++static int a4_adc_convert(struct a4_adc *adc, unsigned int input, int *value)
++{
++	unsigned int status, mux = input;
++	u8 buf[2];
++	int ret;
++
++	if (input == 3) {
++		mux |= PMU_ADC_MUX3_BIAS;
++		ret = regmap_write(adc->map, PMU_ADC_MUXSEL, mux);
++		if (ret)
++			return ret;
++		msleep(80);
++	}
++	ret = regmap_write(adc->map, PMU_ADC_MUXSEL, mux | PMU_ADC_START);
++	if (ret)
++		return ret;
++	ret = regmap_read_poll_timeout(adc->map, PMU_ADC_STATUS, status,
++				       status & PMU_ADC_READY, 1000,
++				       PMU_ADC_TIMEOUT_US);
++	if (!ret)
++		ret = regmap_bulk_read(adc->map, PMU_ADC_VALUE, buf, sizeof(buf));
++	regmap_write(adc->map, PMU_ADC_MUXSEL, 0);
++	if (ret)
++		return ret;
++	*value = buf[1] << 4 | (buf[0] & 0xf);
++	return 0;
++}
++
++static int a4_adc_read_raw(struct iio_dev *indio_dev,
++			   struct iio_chan_spec const *chan, int *val,
++			   int *val2, long mask)
++{
++	struct a4_adc *adc = iio_priv(indio_dev);
++	int ret;
++
++	if (mask == IIO_CHAN_INFO_SCALE) {
++		if (!adc->mv_per_lsb)
++			return -EINVAL;
++		*val = 0;
++		*val2 = adc->mv_per_lsb * 1000;	/* microvolts */
++		return IIO_VAL_INT_PLUS_MICRO;
++	}
++	if (mask != IIO_CHAN_INFO_RAW)
++		return -EINVAL;
++	mutex_lock(&adc->lock);
++	ret = a4_adc_convert(adc, chan->channel, val);
++	mutex_unlock(&adc->lock);
++	return ret ? ret : IIO_VAL_INT;
++}
++
++static const struct iio_info a4_adc_info = {
++	.read_raw = a4_adc_read_raw,
++};
++
++#define A4_ADC_CHANNEL(n) {					\
++	.type = IIO_VOLTAGE,					\
++	.indexed = 1,						\
++	.channel = (n),						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
++}
++
++
++static const struct iio_chan_spec a4_adc_channels[PMU_ADC_INPUTS] = {
++	A4_ADC_CHANNEL(0), A4_ADC_CHANNEL(1), A4_ADC_CHANNEL(2),
++	A4_ADC_CHANNEL(3), A4_ADC_CHANNEL(4), A4_ADC_CHANNEL(5),
++	A4_ADC_CHANNEL(6), A4_ADC_CHANNEL(7), A4_ADC_CHANNEL(8),
++	A4_ADC_CHANNEL(9), A4_ADC_CHANNEL(10), A4_ADC_CHANNEL(11),
++	A4_ADC_CHANNEL(12), A4_ADC_CHANNEL(13), A4_ADC_CHANNEL(14),
++	A4_ADC_CHANNEL(15),
++};
++
++static int a4_adc_probe(struct platform_device *pdev)
++{
++	struct iio_dev *indio_dev;
++	struct iio_chan_spec *channels;
++	struct a4_adc *adc;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(&pdev->dev, sizeof(*adc));
++	if (!indio_dev)
++		return -ENOMEM;
++	adc = iio_priv(indio_dev);
++	adc->map = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!adc->map)
++		return dev_err_probe(&pdev->dev, -ENODEV, "no PMU regmap\n");
++	ret = devm_mutex_init(&pdev->dev, &adc->lock);
++	if (ret)
++		return ret;
++	device_property_read_u32(&pdev->dev, "apple,mv-per-lsb", &adc->mv_per_lsb);
++	/* The template is const, so every device gets its own copy. */
++	channels = devm_kmemdup(&pdev->dev, a4_adc_channels,
++			       sizeof(a4_adc_channels), GFP_KERNEL);
++	if (!channels)
++		return -ENOMEM;
++	if (adc->mv_per_lsb)
++		for (ret = 0; ret < PMU_ADC_INPUTS; ret++)
++			channels[ret].info_mask_separate |= BIT(IIO_CHAN_INFO_SCALE);
++
++	indio_dev->name = "apple-a4-pmu-adc";
++	indio_dev->info = &a4_adc_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = channels;
++	indio_dev->num_channels = ARRAY_SIZE(a4_adc_channels);
++	return devm_iio_device_register(&pdev->dev, indio_dev);
++}
++
++static const struct of_device_id a4_adc_of_match[] = {
++	{ .compatible = "apple,s5l8930-pmu-adc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, a4_adc_of_match);
++
++static struct platform_driver a4_adc_driver = {
++	.driver = {
++		.name = "apple-a4-pmu-adc",
++		.of_match_table = a4_adc_of_match,
++	},
++	.probe = a4_adc_probe,
++};
++module_platform_driver(a4_adc_driver);
++
++MODULE_DESCRIPTION("iPhone 4 PMU ADC");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
+index 425c5fba6..1cb74e085 100644
+--- a/drivers/mfd/Kconfig
++++ b/drivers/mfd/Kconfig
+@@ -886,6 +886,14 @@ config MFD_MAX5970
+ 	  fault protection and voltage and current monitoring capabilities.
+ 	  Also it supports upto 4 indication leds.
+ 
++config MFD_APPLE_A4_PMU
++	tristate "iPhone 4 (Apple A4) PMU"
++	depends on I2C && OF
++	select MFD_SIMPLE_MFD_I2C
++	help
++	  The PMU of the iPhone 4 on I2C bus 0, as a simple-mfd-i2c parent
++	  whose device tree children (backlight, ADC) share its regmap.
++
+ config MFD_MAX14577
+ 	tristate "Maxim Semiconductor MAX14577/77836 MUIC + Charger Support"
+ 	depends on I2C
+diff --git a/drivers/mfd/simple-mfd-i2c.c b/drivers/mfd/simple-mfd-i2c.c
+index 22159913b..5248e8523 100644
+--- a/drivers/mfd/simple-mfd-i2c.c
++++ b/drivers/mfd/simple-mfd-i2c.c
+@@ -94,6 +94,7 @@ static const struct simple_mfd_data maxim_mon_max77705 = {
+ };
+ 
+ static const struct of_device_id simple_mfd_i2c_of_match[] = {
++	{ .compatible = "apple,s5l8930-pmu" },
+ 	{ .compatible = "kontron,sl28cpld" },
+ 	{ .compatible = "silergy,sy7636a", .data = &silergy_sy7636a},
+ 	{ .compatible = "maxim,max5970", .data = &maxim_max5970},
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 79ddb006e..5b5a5e276 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -28,6 +28,13 @@ config POWER_SUPPLY_HWMON
+ 	  Say 'Y' here if you want power supplies to
+ 	  have hwmon sysfs interface too.
+ 
++config BATTERY_APPLE_A4_PMU
++	tristate "iPhone 4 PMU power supply"
++	depends on MFD_APPLE_A4_PMU && IIO
++	help
++	  Reports USB power and the battery voltage of the iPhone 4,
++	  read from its PMU and ADC.
++
+ config APM_POWER
+ 	tristate "APM emulation for class batteries"
+ 	depends on APM_EMULATION
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f943c9150..19e7fd615 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -9,6 +9,7 @@ obj-$(CONFIG_POWER_SUPPLY)	+= power_supply.o
+ obj-$(CONFIG_POWER_SUPPLY_HWMON) += power_supply_hwmon.o
+ obj-$(CONFIG_GENERIC_ADC_BATTERY)	+= generic-adc-battery.o
+ 
++obj-$(CONFIG_BATTERY_APPLE_A4_PMU)	+= apple-a4-pmu-power.o
+ obj-$(CONFIG_APM_POWER)		+= apm_power.o
+ obj-$(CONFIG_AXP20X_POWER)	+= axp20x_usb_power.o
+ obj-$(CONFIG_IP5XXX_POWER)	+= ip5xxx_power.o
+diff --git a/drivers/power/supply/apple-a4-pmu-power.c b/drivers/power/supply/apple-a4-pmu-power.c
+new file mode 100644
+index 000000000..fdd1ab759
+--- /dev/null
++++ b/drivers/power/supply/apple-a4-pmu-power.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Power state of the iPhone 4, read from its PMU on I2C bus 0.
++ *
++ * Only what is certain is reported: whether USB power is present (register
++ * 0x07, bit 3, from openiBoot's plat-a4 pmu.h) and the battery voltage from
++ * PMU ADC input 0 when the ADC has a scale. The charge current and status
++ * registers are not documented anywhere public, so they are not touched.
++ */
++
++#include <linux/iio/consumer.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++
++#define PMU_POWER		0x07
++#define PMU_POWER_USB		BIT(3)
++
++struct a4_power {
++	struct regmap *map;
++	struct iio_channel *vbat;
++};
++
++static int a4_power_get_property(struct power_supply *psy,
++				 enum power_supply_property prop,
++				 union power_supply_propval *val)
++{
++	struct a4_power *power = power_supply_get_drvdata(psy);
++	unsigned int reg;
++	int ret;
++
++	switch (prop) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		ret = regmap_read(power->map, PMU_POWER, &reg);
++		if (ret)
++			return ret;
++		val->intval = !!(reg & PMU_POWER_USB);
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		if (!power->vbat)
++			return -ENODATA;
++		return iio_read_channel_processed(power->vbat, &val->intval);
++	default:
++		return -EINVAL;
++	}
++}
++
++static enum power_supply_property a4_power_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++};
++
++static const struct power_supply_desc a4_power_desc = {
++	.name = "apple-a4-pmu",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = a4_power_props,
++	.num_properties = ARRAY_SIZE(a4_power_props),
++	.get_property = a4_power_get_property,
++};
++
++static int a4_power_probe(struct platform_device *pdev)
++{
++	struct power_supply_config cfg = {};
++	struct a4_power *power;
++	int ret;
++
++	power = devm_kzalloc(&pdev->dev, sizeof(*power), GFP_KERNEL);
++	if (!power)
++		return -ENOMEM;
++	power->map = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!power->map)
++		return dev_err_probe(&pdev->dev, -ENODEV, "no PMU regmap\n");
++	/* Optional: without it the voltage is simply not reported. */
++	power->vbat = devm_iio_channel_get(&pdev->dev, "battery");
++	if (IS_ERR(power->vbat)) {
++		ret = PTR_ERR(power->vbat);
++		if (ret != -ENODEV)
++			return dev_err_probe(&pdev->dev, ret, "no battery ADC\n");
++		power->vbat = NULL;
++	}
++	cfg.drv_data = power;
++	cfg.fwnode = dev_fwnode(&pdev->dev);
++	return PTR_ERR_OR_ZERO(devm_power_supply_register(&pdev->dev, &a4_power_desc,
++							 &cfg));
++}
++
++static const struct of_device_id a4_power_of_match[] = {
++	{ .compatible = "apple,s5l8930-pmu-power" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, a4_power_of_match);
++
++static struct platform_driver a4_power_driver = {
++	.driver = {
++		.name = "apple-a4-pmu-power",
++		.of_match_table = a4_power_of_match,
++	},
++	.probe = a4_power_probe,
++};
++module_platform_driver(a4_power_driver);
++
++MODULE_DESCRIPTION("iPhone 4 PMU power supply");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+index d9374d208..48f315afa 100644
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -242,6 +242,13 @@ config BACKLIGHT_HP700
+ 	  If you have an HP Jornada 700 series,
+ 	  say Y to include backlight control driver.
+ 
++config BACKLIGHT_APPLE_A4_PMU
++	tristate "iPhone 4 PMU backlight"
++	depends on MFD_APPLE_A4_PMU
++	help
++	  The display backlight of the iPhone 4 (Apple A4), set through
++	  registers of its PMU on I2C.
++
+ config BACKLIGHT_PWM
+ 	tristate "Generic PWM based Backlight Driver"
+ 	depends on PWM
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+index dfbb169bf..cc90a77b7 100644
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -50,6 +50,7 @@ obj-$(CONFIG_BACKLIGHT_MP3309C)		+= mp3309c.o
+ obj-$(CONFIG_BACKLIGHT_MT6370)		+= mt6370-backlight.o
+ obj-$(CONFIG_BACKLIGHT_OMAP1)		+= omap1_bl.o
+ obj-$(CONFIG_BACKLIGHT_PANDORA)		+= pandora_bl.o
++obj-$(CONFIG_BACKLIGHT_APPLE_A4_PMU)	+= apple-a4-pmu-bl.o
+ obj-$(CONFIG_BACKLIGHT_PWM)		+= pwm_bl.o
+ obj-$(CONFIG_BACKLIGHT_QCOM_WLED)	+= qcom-wled.o
+ obj-$(CONFIG_BACKLIGHT_RT4831)		+= rt4831-backlight.o
+diff --git a/drivers/video/backlight/apple-a4-pmu-bl.c b/drivers/video/backlight/apple-a4-pmu-bl.c
+new file mode 100644
+index 000000000..2f9943b47
+--- /dev/null
++++ b/drivers/video/backlight/apple-a4-pmu-bl.c
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Display backlight of the iPhone 4, driven by its PMU on I2C bus 0.
++ *
++ * The level is 11 bits split over two registers, plus an enable register.
++ * Register map from openiBoot's plat-a4 clcd.c, verified on hardware: writing
++ * a low level dimmed the panel and the boot level (1500) restored it. The PMU
++ * itself is a simple-mfd-i2c parent; this is one of its children.
++ */
++
++#include <linux/backlight.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#define PMU_BL_HIGH	0x66	/* level >> 3 */
++#define PMU_BL_LOW	0x67	/* level & 7 */
++#define PMU_BL_CTRL	0x68
++#define PMU_BL_ON	0x15
++#define PMU_BL_MAX	2047
++
++static int a4_bl_update(struct backlight_device *bl)
++{
++	struct regmap *map = bl_get_data(bl);
++	int level = backlight_get_brightness(bl);
++	int ret;
++
++	if (!level)
++		return regmap_write(map, PMU_BL_CTRL, 0);
++	ret = regmap_write(map, PMU_BL_HIGH, level >> 3);
++	if (!ret)
++		ret = regmap_write(map, PMU_BL_LOW, level & 7);
++	if (!ret)
++		ret = regmap_write(map, PMU_BL_CTRL, PMU_BL_ON);
++	return ret;
++}
++
++static const struct backlight_ops a4_bl_ops = {
++	.options = BL_CORE_SUSPENDRESUME,
++	.update_status = a4_bl_update,
++};
++
++static int a4_bl_probe(struct platform_device *pdev)
++{
++	struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.max_brightness = PMU_BL_MAX,
++		.scale = BACKLIGHT_SCALE_LINEAR,
++	};
++	struct backlight_device *bl;
++	unsigned int high, low, ctrl;
++	struct regmap *map;
++	int ret;
++
++	map = dev_get_regmap(pdev->dev.parent, NULL);
++	if (!map)
++		return dev_err_probe(&pdev->dev, -ENODEV, "no PMU regmap\n");
++
++	/* Start from what the bootloader set, so probing does not flicker. */
++	ret = regmap_read(map, PMU_BL_HIGH, &high);
++	if (!ret)
++		ret = regmap_read(map, PMU_BL_LOW, &low);
++	if (!ret)
++		ret = regmap_read(map, PMU_BL_CTRL, &ctrl);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "cannot read the PMU backlight registers\n");
++	props.brightness = ctrl ? min(high << 3 | (low & 7), PMU_BL_MAX) : 0;
++
++	bl = devm_backlight_device_register(&pdev->dev, "apple-a4-pmu", &pdev->dev,
++					    map, &a4_bl_ops, &props);
++	if (IS_ERR(bl))
++		return PTR_ERR(bl);
++	dev_info(&pdev->dev, "backlight at level %d of %d\n", props.brightness,
++		 PMU_BL_MAX);
++	return 0;
++}
++
++static const struct of_device_id a4_bl_of_match[] = {
++	{ .compatible = "apple,s5l8930-pmu-backlight" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, a4_bl_of_match);
++
++static struct platform_driver a4_bl_driver = {
++	.driver = {
++		.name = "apple-a4-pmu-bl",
++		.of_match_table = a4_bl_of_match,
++	},
++	.probe = a4_bl_probe,
++};
++module_platform_driver(a4_bl_driver);
++
++MODULE_DESCRIPTION("iPhone 4 PMU backlight");
++MODULE_LICENSE("GPL");

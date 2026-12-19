@@ -1,0 +1,247 @@
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+index 891729c9c..0a3bb4b1d 100644
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -987,6 +987,13 @@ config SPI_QCOM_GENI
+ 	  This driver can also be built as a module.  If so, the module
+ 	  will be called spi-geni-qcom.
+ 
++config SPI_S5L8930
++	tristate "Apple A4 (S5L8930) SPI controller"
++	depends on ARCH_S5L8930 || COMPILE_TEST
++	help
++	  The SPI controllers of the Apple A4 SoC (iPhone 4), polled, 8-bit
++	  words. Devices are selected with their own GPIO.
++
+ config SPI_S3C64XX
+ 	tristate "Samsung S3C64XX/Exynos SoC series type SPI"
+ 	depends on (PLAT_SAMSUNG || ARCH_S5PV210 || ARCH_EXYNOS || COMPILE_TEST)
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+index 062c85989..e55147331 100644
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -129,6 +129,7 @@ obj-$(CONFIG_SPI_RPCIF)			+= spi-rpc-if.o
+ obj-$(CONFIG_SPI_RSPI)			+= spi-rspi.o
+ obj-$(CONFIG_SPI_RZV2H_RSPI)		+= spi-rzv2h-rspi.o
+ obj-$(CONFIG_SPI_RZV2M_CSI)		+= spi-rzv2m-csi.o
++obj-$(CONFIG_SPI_S5L8930)		+= spi-s5l8930.o
+ obj-$(CONFIG_SPI_S3C64XX)		+= spi-s3c64xx.o
+ obj-$(CONFIG_SPI_SC18IS602)		+= spi-sc18is602.o
+ obj-$(CONFIG_SPI_SH)			+= spi-sh.o
+diff --git a/drivers/spi/spi-s5l8930.c b/drivers/spi/spi-s5l8930.c
+new file mode 100644
+index 000000000..94c1c01ae
+--- /dev/null
++++ b/drivers/spi/spi-s5l8930.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * SPI controller of the Apple A4 (S5L8930), as in the iPhone 4.
++ *
++ * Register layout from openiBoot's plat-a4/spi.c, the transfer sequence
++ * verified on hardware by the n90-touch bring-up tool: the block only shifts
++ * while CTRL.RUN is set (words written to an idle block are dropped), the TX
++ * and RX levels live in STATUS, and the clock divider is the peripheral clock
++ * (24 MHz) divided by the wanted rate.
++ *
++ * Polled, 8-bit words, no chip select of its own: devices on these buses are
++ * selected with a GPIO (the touch chip's CS is GPIO 49), which the device
++ * driver handles or the core does via cs-gpios.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/spi/spi.h>
++
++#define A4_SPI_CTRL		0x00
++#define A4_SPI_CTRL_RUN		BIT(0)
++#define A4_SPI_CTRL_FIFO_RST	(BIT(2) | BIT(3))
++#define A4_SPI_CFG		0x04
++#define A4_SPI_CFG_MASTER	0x18	/* ENS CK | MASTER */
++#define A4_SPI_CFG_CPHA		BIT(1)
++#define A4_SPI_CFG_CPOL		BIT(2)
++#define A4_SPI_CFG_NCLK		BIT(14)
++#define A4_SPI_CFG_WORDSIZE_SHIFT 15
++#define A4_SPI_STATUS		0x08
++#define A4_SPI_STATUS_RX_READY	BIT(0)
++#define A4_SPI_STATUS_DONE	0x400002
++#define A4_SPI_TX_LEVEL(s)	(((s) >> 6) & 0x1f)
++#define A4_SPI_RX_LEVEL(s)	(((s) >> 11) & 0x1f)
++#define A4_SPI_PIN		0x0c
++#define A4_SPI_TXDATA		0x10
++#define A4_SPI_RXDATA		0x20
++#define A4_SPI_CLKDIV		0x30
++#define A4_SPI_RXCNT		0x34
++#define A4_SPI_TXCNT		0x4c
++
++#define A4_SPI_FIFO_DEPTH	16
++#define A4_SPI_DEFAULT_HZ	24000000
++
++struct a4_spi {
++	struct spi_controller *ctlr;
++	void __iomem *base;
++	unsigned long clk_hz;
++};
++
++static inline u32 a4_rd(struct a4_spi *spi, u32 off)
++{
++	return readl(spi->base + off);
++}
++
++static inline void a4_wr(struct a4_spi *spi, u32 off, u32 val)
++{
++	writel(val, spi->base + off);
++}
++
++static void a4_spi_setup_hw(struct a4_spi *spi, struct spi_device *spi_dev,
++			   unsigned int hz)
++{
++	unsigned int div = spi->clk_hz / hz;
++	u32 cfg = A4_SPI_CFG_MASTER | A4_SPI_CFG_NCLK;
++
++	if (div < 2)
++		div = 2;
++	if (div > 0x7ff)
++		div = 0x7ff;
++	if (spi_dev->mode & SPI_CPHA)
++		cfg |= A4_SPI_CFG_CPHA;
++	if (spi_dev->mode & SPI_CPOL)
++		cfg |= A4_SPI_CFG_CPOL;
++	a4_wr(spi, A4_SPI_CTRL, 0);
++	a4_wr(spi, A4_SPI_CLKDIV, div);
++	a4_wr(spi, A4_SPI_CFG, cfg);
++	a4_wr(spi, A4_SPI_PIN, 2);
++}
++
++static int a4_spi_transfer(struct a4_spi *spi, const u8 *tx, u8 *rx, unsigned int len)
++{
++	unsigned int txi = 0, rxi = 0, stalled = 0;
++	u32 status;
++
++	/* Enable the block, reset both FIFOs, then feed it. */
++	a4_wr(spi, A4_SPI_CTRL, A4_SPI_CTRL_RUN);
++	a4_wr(spi, A4_SPI_CTRL, A4_SPI_CTRL_RUN | A4_SPI_CTRL_FIFO_RST);
++	a4_wr(spi, A4_SPI_STATUS, a4_rd(spi, A4_SPI_STATUS));
++	a4_wr(spi, A4_SPI_TXCNT, len);
++	a4_wr(spi, A4_SPI_RXCNT, rx ? len : 0);
++	a4_wr(spi, A4_SPI_CTRL, A4_SPI_CTRL_RUN);
++
++	while (rx ? rxi < len : 1) {
++		unsigned int done = txi + rxi;
++		int room;
++
++		status = a4_rd(spi, A4_SPI_STATUS);
++		room = A4_SPI_FIFO_DEPTH - A4_SPI_TX_LEVEL(status);
++		if (rx) {
++			/* never let unread RX words exceed the FIFO */
++			int free_rx = A4_SPI_FIFO_DEPTH - (txi - rxi) - A4_SPI_RX_LEVEL(status);
++
++			if (room > free_rx)
++				room = free_rx;
++		}
++		while (room-- > 0 && txi < len) {
++			a4_wr(spi, A4_SPI_TXDATA, tx ? tx[txi] : 0);
++			txi++;
++		}
++		if (rx) {
++			int n = A4_SPI_RX_LEVEL(status);
++
++			while (n-- > 0 && rxi < len)
++				rx[rxi++] = a4_rd(spi, A4_SPI_RXDATA);
++		} else if (txi >= len && A4_SPI_TX_LEVEL(status) == 0) {
++			break;
++		}
++		/*
++		 * A controller that stops shifting (clock gate off, FIFO
++		 * stuck) would spin here forever and starve the whole
++		 * system: give up after 20 ms without progress.
++		 */
++		if (txi + rxi == done) {
++			if (++stalled > 20000) {
++				a4_wr(spi, A4_SPI_STATUS, a4_rd(spi, A4_SPI_STATUS));
++				return -ETIMEDOUT;
++			}
++			udelay(1);
++		} else {
++			stalled = 0;
++		}
++	}
++	if (!rx) {
++		/* let the last word leave the shifter */
++		unsigned int spins;
++
++		for (spins = 0; spins < 20000; spins++) {
++			if (a4_rd(spi, A4_SPI_STATUS) & A4_SPI_STATUS_DONE)
++				break;
++			udelay(1);
++		}
++	}
++	a4_wr(spi, A4_SPI_STATUS, a4_rd(spi, A4_SPI_STATUS));
++	return 0;
++}
++
++static int a4_spi_transfer_one(struct spi_controller *ctlr,
++			      struct spi_device *spi_dev,
++			      struct spi_transfer *t)
++{
++	struct a4_spi *spi = spi_controller_get_devdata(ctlr);
++	unsigned int hz = t->speed_hz ? t->speed_hz : spi_dev->max_speed_hz;
++	int ret;
++
++	a4_spi_setup_hw(spi, spi_dev, hz);
++	ret = a4_spi_transfer(spi, t->tx_buf, t->rx_buf, t->len);
++	if (t->delay.unit == SPI_DELAY_UNIT_USECS && t->delay.value)
++		udelay(t->delay.value);
++	spi_finalize_current_transfer(ctlr);
++	return ret;
++}
++
++static int a4_spi_probe(struct platform_device *pdev)
++{
++	struct spi_controller *ctlr;
++	struct a4_spi *spi;
++
++	ctlr = devm_spi_alloc_host(&pdev->dev, sizeof(*spi));
++	if (!ctlr)
++		return -ENOMEM;
++	spi = spi_controller_get_devdata(ctlr);
++	spi->ctlr = ctlr;
++	spi->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(spi->base))
++		return PTR_ERR(spi->base);
++	if (device_property_read_u32(&pdev->dev, "clock-frequency",
++				     (u32 *)&spi->clk_hz))
++		spi->clk_hz = A4_SPI_DEFAULT_HZ;
++
++	ctlr->dev.of_node = pdev->dev.of_node;
++	ctlr->mode_bits = SPI_CPOL | SPI_CPHA | SPI_CS_HIGH;
++	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
++	ctlr->max_speed_hz = spi->clk_hz / 2;
++	ctlr->num_chipselect = 1;
++	ctlr->use_gpio_descriptors = true;
++	ctlr->transfer_one = a4_spi_transfer_one;
++	platform_set_drvdata(pdev, spi);
++	return devm_spi_register_controller(&pdev->dev, ctlr);
++}
++
++static const struct of_device_id a4_spi_of_match[] = {
++	{ .compatible = "apple,s5l8930-spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, a4_spi_of_match);
++
++static struct platform_driver a4_spi_driver = {
++	.probe = a4_spi_probe,
++	.driver = {
++		.name = "spi-s5l8930",
++		.of_match_table = a4_spi_of_match,
++	},
++};
++module_platform_driver(a4_spi_driver);
++
++MODULE_DESCRIPTION("Apple A4 (S5L8930) SPI controller");
++MODULE_LICENSE("GPL");

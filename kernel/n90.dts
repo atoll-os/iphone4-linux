@@ -1,0 +1,333 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <0x01>;
+	#size-cells = <0x01>;
+	model = "Apple iPhone 4";
+	compatible = "apple,n90", "samsung,s5l8930";
+	chassis-type = "handset";
+
+	aliases {
+		i2c0 = "/soc/i2c@83200000";
+		i2c1 = "/soc/i2c@83300000";
+		i2c2 = "/soc/i2c@83400000";
+	};
+
+	cpus {
+		#address-cells = <0x01>;
+		#size-cells = <0x00>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a8";
+			reg = <0x00>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <0x01>;
+		#size-cells = <0x01>;
+		ranges;
+
+		serial@82500000 {
+			compatible = "apple,s5l-uart";
+			reg = <0x82500000 0x1000>;
+			reg-io-width = <0x04>;
+			id = <0x00>;
+			interrupt-parent = <0x01>;
+			interrupts = <0x16>;
+			clocks = <0x02>;
+			clock-names = "uart";
+		};
+
+		interrupt-controller@BF200000 {
+			compatible = "arm,pl192-vic";
+			interrupt-controller;
+			reg = <0xbf200000 0x1000>;
+			#interrupt-cells = <0x01>;
+			phandle = <0x01>;
+		};
+
+		interrupt-controller@BF210000 {
+			compatible = "arm,pl192-vic";
+			interrupt-controller;
+			reg = <0xbf210000 0x1000>;
+			#interrupt-cells = <0x01>;
+			phandle = <0x06>;
+		};
+
+		interrupt-controller@BF220000 {
+			compatible = "arm,pl192-vic";
+			interrupt-controller;
+			reg = <0xbf220000 0x1000>;
+			#interrupt-cells = <0x01>;
+		};
+
+		interrupt-controller@BF230000 {
+			compatible = "arm,pl192-vic";
+			interrupt-controller;
+			reg = <0xbf230000 0x1000>;
+			#interrupt-cells = <0x01>;
+			phandle = <0x07>;
+		};
+
+		timer@BF102000 {
+			compatible = "apple,s5l8930-timer";
+			reg = <0xbf102000 0x4000>;
+			clocks = <0x02>;
+			interrupt-parent = <0x01>;
+			interrupts = <0x06>;
+		};
+
+		/* Apple A4 I2C (openiBoot plat-a4/i2c.c), polled: the
+		 * interrupts are 0x13..0x15 on the first VIC once the
+		 * driver uses them. */
+		i2c@83200000 {
+			compatible = "apple,s5l8930-i2c";
+			reg = <0x83200000 0x1000>;
+			#address-cells = <0x01>;
+			#size-cells = <0x00>;
+
+			/* AK8975 compass, WIA 0x48 read on hardware; no EOC
+			 * line declared, so the driver polls. */
+			magnetometer@d {
+				compatible = "asahi-kasei,ak8975";
+				reg = <0x0d>;
+			};
+
+			/* The PMU; its children share one regmap. */
+			pmu@74 {
+				compatible = "apple,s5l8930-pmu";
+				reg = <0x74>;
+
+				backlight {
+					compatible = "apple,s5l8930-pmu-backlight";
+				};
+
+				adc0: adc {
+					compatible = "apple,s5l8930-pmu-adc";
+					#io-channel-cells = <0x01>;
+				};
+
+				power {
+					compatible = "apple,s5l8930-pmu-power";
+					io-channels = <&adc0 0>;
+				};
+			};
+		};
+
+		i2c@83300000 {
+			compatible = "apple,s5l8930-i2c";
+			reg = <0x83300000 0x1000>;
+			#address-cells = <0x01>;
+			#size-cells = <0x00>;
+		};
+
+		i2c@83400000 {
+			compatible = "apple,s5l8930-i2c";
+			reg = <0x83400000 0x1000>;
+			#address-cells = <0x01>;
+			#size-cells = <0x00>;
+
+			accelerometer@19 {
+				compatible = "st,lis331dlh-accel";
+				reg = <0x19>;
+			};
+
+			/* WHOAMI 0x0f = 0xd3, the L3G4200D's value. */
+			gyro@68 {
+				compatible = "st,l3g4200d-gyro";
+				reg = <0x68>;
+			};
+		};
+
+		spi1: spi@82100000 {
+			compatible = "apple,s5l8930-spi";
+			reg = <0x82100000 0x1000>;
+			clock-frequency = <0x16e3600>;	/* 24 MHz peripheral clock */
+			#address-cells = <0x01>;
+			#size-cells = <0x00>;
+			/* The Nimbus touch IC's chip select, GPIO 49. */
+			cs-gpios = <0x04 0x31 0x01>;
+
+			/* The Nimbus touch IC: a Z2 controller like the MacBook
+			 * touch bars, so it binds to apple_z2. Its reset is
+			 * GPIO 20 (active low) and it signals data on ATN,
+			 * GPIO 21. ATN stays low until a packet is read, and
+			 * the A4 latches that as a level interrupt, so the
+			 * driver polls the pin instead (see apple_z2.c). The raw
+			 * coordinates are in 0.01 mm on a 5000 x 7500 surface. */
+			touch@0 {
+				compatible = "apple,s5l8930-touch";
+				reg = <0x00>;
+				spi-max-frequency = <0x4c4b40>;
+				reset-gpios = <0x04 0x14 0x01>;
+				atn-gpios = <0x04 0x15 0x00>;
+				firmware-name = "apple/n90-z2.bin";
+				touchscreen-size-x = <0x1388>;
+				touchscreen-size-y = <0x1d4c>;
+				touchscreen-inverted-y;
+			};
+		};
+
+		/* SDHCI (openiBoot plat-a4/sdio.h is the same register map);
+		 * the WiFi chip, a Broadcom BCM4329, is the card on it. IRQ
+		 * 0x26 is VIC1 line 6 (openiBoot: vic = irq >> 5). */
+		mmc@80000000 {
+			compatible = "apple,s5l8930-sdhci";
+			reg = <0x80000000 0x100>, <0xbf1010a0 0x04>;
+			reg-names = "sdhci", "pmgr";
+			interrupt-parent = <0x06>;
+			interrupts = <0x06>;
+			bus-width = <0x04>;
+			non-removable;
+			clock-frequency = <51300000>;
+		};
+
+		gpio@BFA00000 {
+			compatible = "apple,s5l8930-gpio";
+			reg = <0xbfa00000 0x1000>;
+			gpio-controller;
+			#gpio-cells = <0x02>;
+			phandle = <0x04>;
+			/* The GPIO interrupt block is line 20 of VIC3
+			 * (openiBoot: GPIO_INTERRUPT 0x74). */
+			interrupt-controller;
+			#interrupt-cells = <0x02>;
+			interrupt-parent = <0x07>;
+			interrupts = <0x14>;
+		};
+	};
+
+	/* The buttons are active-low on GPIO port 0, pins 0..4 (openiBoot's
+	 * plat-a4 buttons.h). No interrupt support yet, so poll them. The
+	 * touchscreen is defective on this phone, which makes them the only
+	 * input device. */
+	gpio-keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <0x32>;
+
+		home {
+			label = "Home";
+			gpios = <0x04 0x00 0x01>;
+			linux,code = <0xac>;	/* KEY_HOMEPAGE */
+		};
+
+		hold {
+			label = "Power";
+			gpios = <0x04 0x01 0x01>;
+			linux,code = <0x74>;	/* KEY_POWER */
+		};
+
+		volume-up {
+			label = "Volume up";
+			gpios = <0x04 0x02 0x01>;
+			linux,code = <0x73>;	/* KEY_VOLUMEUP */
+		};
+
+		volume-down {
+			label = "Volume down";
+			gpios = <0x04 0x03 0x01>;
+			linux,code = <0x72>;	/* KEY_VOLUMEDOWN */
+		};
+
+		ringer {
+			label = "Ringer";
+			gpios = <0x04 0x04 0x01>;
+			linux,code = <0x71>;	/* KEY_MUTE */
+		};
+	};
+
+	clocks {
+		#address-cells = <0x01>;
+		#size-cells = <0x01>;
+		ranges;
+
+		osc24M {
+			#clock-cells = <0x00>;
+			compatible = "fixed-clock";
+			clock-frequency = <0x16e3600>;
+			phandle = <0x02>;
+		};
+	};
+
+	usbphy@86000000 {
+		compatible = "apple,s5l8702-otgphy";
+		reg = <0x86000000 0x1000>;
+		status = "okay";
+		#phy-cells = <0x00>;
+		phandle = <0x03>;
+	};
+
+	usb@86100000 {
+		compatible = "apple,s5l87xx-usb";
+		reg = <0x86100000 0x40000>;
+		interrupt-parent = <0x01>;
+		interrupts = <0x0d>;
+		phys = <0x03>;
+		phy-names = "usb2-phy";
+		clocks = <0x02>;
+		clock-names = "otg";
+		g-rx-fifo-size = <0x11b>;
+		g-np-tx-fifo-size = <0x100>;
+		g-tx-fifo-size = <0x40 0x40 0x40 0x80 0x80 0x80 0x100 0x100 0x180>;
+		status = "okay";
+		dr_mode = "peripheral";
+	};
+
+	chosen {
+		#address-cells = <0x01>;
+		#size-cells = <0x01>;
+		ranges;
+		bootargs = "console=tty0 ignore_loglevel loglevel=8 rdinit=/init panic=0 cma=32M ip=10.0.0.2:10.0.0.1::255.255.255.0::usb0:off";
+		linux,initrd-start = <0x0e000000>;
+		linux,initrd-end = <0x0e0dad16>;
+	};
+
+	/* The panel memory the bootloader left scanning, driven by our own
+	 * fbdev driver (SGX535 2D accelerated) instead of simpledrm's shadow
+	 * buffer. It must sit on the root node: children of chosen are not
+	 * populated as platform devices. */
+	display@f700000 {
+		compatible = "apple,atoll-lcd";
+		reg = <0xf700000 0x258000>, <0x85100000 0x10000>,
+		      <0xbf101000 0x1000>;
+		reg-names = "fb", "sgx", "pmgr";
+		width = <0x280>;
+		height = <0x3c0>;
+		stride = <0xa00>;
+		format = "x8r8g8b8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <0x01>;
+		#size-cells = <0x01>;
+		ranges;
+
+		fbmem@f700000 {
+			reg = <0xf700000 0x258000>;
+			no-map;
+		};
+
+		/* sgx-probe's uncached carveout, mapped through /dev/mem: the A4's
+		 * caches are not coherent with the SGX bus interface. The Sxmo tree
+		 * (sxmo-up.sh dtb) drops it and gives the 64 MiB back. */
+		sgx-carveout@8000000 {
+			reg = <0x8000000 0x4000000>;
+			no-map;
+		};
+
+		ramoops@ffe0000 {
+			compatible = "ramoops";
+			reg = <0xffe0000 0x20000>;
+			record-size = <0x4000>;
+			console-size = <0x4000>;
+		};
+	};
+};

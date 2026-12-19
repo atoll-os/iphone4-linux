@@ -1,0 +1,4 @@
+# Device nodes the kernel needs before init mounts devtmpfs: without
+# /dev/console it boots with "unable to open an initial console".
+# Passed to CONFIG_INITRAMFS_SOURCE next to the rootfs directory.
+nod /dev/console 600 0 0 c 5 1

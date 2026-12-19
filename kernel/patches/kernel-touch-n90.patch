@@ -1,0 +1,380 @@
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 196905162..754d51c80 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -105,7 +105,7 @@ config TOUCHSCREEN_ADC
+ 
+ config TOUCHSCREEN_APPLE_Z2
+ 	tristate "Apple Z2 touchscreens"
+-	depends on SPI && (ARCH_APPLE || COMPILE_TEST)
++	depends on SPI && (ARCH_APPLE || ARCH_S5L8930 || COMPILE_TEST)
+ 	help
+ 	  Say Y here if you have an ARM Apple device with
+ 	  a touchscreen or a touchbar.
+diff --git a/drivers/input/touchscreen/apple_z2.c b/drivers/input/touchscreen/apple_z2.c
+index 0de161eae..a51f21e40 100644
+--- a/drivers/input/touchscreen/apple_z2.c
++++ b/drivers/input/touchscreen/apple_z2.c
+@@ -7,6 +7,8 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/workqueue.h>
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
+ #include <linux/input/touchscreen.h>
+@@ -27,6 +29,7 @@
+ #define LOAD_COMMAND_SEND_BLOB           1
+ #define LOAD_COMMAND_SEND_CALIBRATION    2
+ #define CAL_PROP_NAME                    "apple,z2-cal-blob"
++#define APPLE_Z2_RX_BUF_SIZE             4000
+ 
+ struct apple_z2 {
+ 	struct spi_device *spidev;
+@@ -39,6 +42,8 @@ struct apple_z2 {
+ 	const char *fw_name;
+ 	u8 *tx_buf;
+ 	u8 *rx_buf;
++	struct gpio_desc *atn_gpio;
++	struct delayed_work poll_work;
+ };
+ 
+ struct apple_z2_finger {
+@@ -142,7 +147,14 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
+ 	if (error)
+ 		return error;
+ 
++	/*
++	 * The length comes from the device, which can answer with garbage
++	 * (no firmware running, no ATN): never let it size the DMA into
++	 * rx_buf.
++	 */
+ 	pkt_len = (get_unaligned_le16(z2->rx_buf + 1) + 8) & 0xfffffffc;
++	if (pkt_len < 5 || pkt_len > APPLE_Z2_RX_BUF_SIZE)
++		return -EIO;
+ 
+ 	error = spi_read(z2->spidev, z2->rx_buf, pkt_len);
+ 	if (error)
+@@ -153,6 +165,194 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
+ 	return 0;
+ }
+ 
++/*
++ * Some controllers latch ATN until the pending data is read and re-assert
++ * their interrupt line for as long as it stays low. On them an armed pin
++ * storms the interrupt controller (the iPhone 4's A4 GPIO does), so when the
++ * device tree gives an ATN GPIO instead of an interrupt, the packet read is
++ * polled. A 10 ms poll is nothing on the phone's A8.
++ */
++/*
++ * N90 bring-up: the iPhone 4's bootloader does not run the uploaded firmware
++ * on its own. openiBoot's Z2 driver (the protocol reference) first reads a
++ * version register, patches four registers if it is not the expected value,
++ * requests calibration and finally sends an execute packet. The packet
++ * layouts below are the protocol facts documented in
++ * tools/phone-bench/apple-linux/n90/touch.md: two command bytes, the
++ * arguments as 16-bit halves low half first (each big-endian), and a
++ * big-endian sum of the argument bytes.
++ */
++#define N90_SPI_NORMAL_HZ	83000
++#define N90_Z2_VERSION_ADDR	0x10008ffc
++#define N90_Z2_VERSION		0x5a020028
++#define N90_ACK_REG_WRITE	0x4ad1
++
++/* One bootloader transfer: chip select low, the reference's 10 ms lead,
++ * then the bytes at NORMAL speed. */
++static int n90_xfer(struct apple_z2 *z2, const u8 *tx, u8 *rx, size_t len)
++{
++	struct spi_transfer xfers[2] = {
++		{
++			.delay = { .value = 10000, .unit = SPI_DELAY_UNIT_USECS },
++		},
++		{
++			.tx_buf = tx,
++			.rx_buf = rx,
++			.len = len,
++			.speed_hz = N90_SPI_NORMAL_HZ,
++			.bits_per_word = 8,
++		},
++	};
++
++	return spi_sync_transfer(z2->spidev, xfers, 2);
++}
++
++/* Waits up to 1 ms for ATN, then exchanges the 2-byte ack command. */
++static u16 n90_atn_ack(struct apple_z2 *z2)
++{
++	u8 tx[2] = { 0x1a, 0xa1 }, rx[2] = { 0, 0 };
++	unsigned int i;
++
++	for (i = 0; i < 100 && gpiod_get_value(z2->atn_gpio); i++)
++		udelay(10);
++	if (n90_xfer(z2, tx, rx, sizeof(tx)))
++		return 0xffff;
++	return (rx[0] << 8) | rx[1];
++}
++
++static u32 n90_long_atn_ack(struct apple_z2 *z2)
++{
++	u8 tx[8] = { 0x1a, 0xa1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1 };
++	u8 rx[8] = { 0 };
++
++	if (n90_xfer(z2, tx, rx, sizeof(tx)))
++		return 0xffffffff;
++	return (rx[2] << 8) | rx[3] | (rx[4] << 24) | (rx[5] << 16);
++}
++
++static u16 n90_sum(const u8 *buf, size_t from, size_t to)
++{
++	u16 sum = 0;
++	size_t i;
++
++	for (i = from; i <= to; i++)
++		sum += buf[i];
++	return sum;
++}
++
++static u32 n90_read_reg(struct apple_z2 *z2, u32 address)
++{
++	u8 tx[8], rx[8] = { 0 };
++	u16 sum;
++
++	tx[0] = 0x1c;
++	tx[1] = 0x73;
++	tx[2] = (address >> 8) & 0xff;
++	tx[3] = address & 0xff;
++	tx[4] = (address >> 24) & 0xff;
++	tx[5] = (address >> 16) & 0xff;
++	sum = n90_sum(tx, 2, 5);
++	tx[6] = sum >> 8;
++	tx[7] = sum & 0xff;
++
++	if (n90_xfer(z2, tx, rx, sizeof(tx)))
++		return 0xffffffff;
++	return n90_long_atn_ack(z2);
++}
++
++static bool n90_write_reg(struct apple_z2 *z2, u32 address, u32 value, u32 mask)
++{
++	u8 tx[16], rx[16] = { 0 };
++	u16 sum;
++
++	tx[0] = 0x1e;
++	tx[1] = 0x33;
++	tx[2] = (address >> 8) & 0xff;
++	tx[3] = address & 0xff;
++	tx[4] = (address >> 24) & 0xff;
++	tx[5] = (address >> 16) & 0xff;
++	tx[6] = (mask >> 8) & 0xff;
++	tx[7] = mask & 0xff;
++	tx[8] = (mask >> 24) & 0xff;
++	tx[9] = (mask >> 16) & 0xff;
++	tx[10] = (value >> 8) & 0xff;
++	tx[11] = value & 0xff;
++	tx[12] = (value >> 24) & 0xff;
++	tx[13] = (value >> 16) & 0xff;
++	sum = n90_sum(tx, 2, 13);
++	tx[14] = sum >> 8;
++	tx[15] = sum & 0xff;
++
++	if (n90_xfer(z2, tx, rx, sizeof(tx)))
++		return false;
++	return n90_atn_ack(z2) == N90_ACK_REG_WRITE;
++}
++
++static int n90_start_firmware(struct apple_z2 *z2)
++{
++	static const struct {
++		u32 address, value, mask;
++	} patch[] = {
++		{ 0x10001c04, 0x16e4, 0x1fff },
++		{ 0x10001c08, 0x840000, 0xff0000 },
++		{ 0x1000300c, 0x05, 0x85 },
++		{ 0x1000304c, 0x20, 0xffffffff },
++	};
++	u8 tx[12], rx[12] = { 0 };
++	u16 sum;
++	u32 version;
++	int i;
++
++	version = n90_read_reg(z2, N90_Z2_VERSION_ADDR);
++	dev_info(&z2->spidev->dev, "N90 Z2 version 0x%08x\n", version);
++	if (version != N90_Z2_VERSION) {
++		for (i = 0; i < ARRAY_SIZE(patch); i++) {
++			if (!n90_write_reg(z2, patch[i].address,
++					   patch[i].value, patch[i].mask)) {
++				dev_err(&z2->spidev->dev,
++					"cannot write register 0x%08x\n",
++					patch[i].address);
++				return -EIO;
++			}
++		}
++	}
++
++	tx[0] = 0x1f;
++	tx[1] = 0x01;
++	if (n90_xfer(z2, tx, rx, 2))
++		return -EIO;
++	msleep(65);
++	dev_info(&z2->spidev->dev, "calibration ack 0x%04x\n", n90_atn_ack(z2));
++
++	tx[0] = 0x1d;
++	tx[1] = 0x53;
++	tx[2] = 0x18;
++	tx[3] = 0x00;
++	tx[4] = 0x10;
++	tx[5] = 0x00;
++	tx[6] = 0x00;
++	tx[7] = 0x01;
++	tx[8] = 0x00;
++	tx[9] = 0x00;
++	sum = n90_sum(tx, 2, 9);
++	tx[10] = sum >> 8;
++	tx[11] = sum & 0xff;
++	if (n90_xfer(z2, tx, rx, sizeof(tx)))
++		return -EIO;
++	dev_info(&z2->spidev->dev, "execute packet sent\n");
++	return 0;
++}
++
++static void apple_z2_poll(struct work_struct *work)
++{
++	struct apple_z2 *z2 = container_of(work, struct apple_z2,
++					   poll_work.work);
++
++	if (!gpiod_get_value(z2->atn_gpio))
++		apple_z2_read_packet(z2);
++	schedule_delayed_work(&z2->poll_work, msecs_to_jiffies(10));
++}
++
+ static irqreturn_t apple_z2_irq(int irq, void *data)
+ {
+ 	struct apple_z2 *z2 = data;
+@@ -321,7 +521,11 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
+ 
+ 
+ 	z2->booted = true;
++	if (z2->atn_gpio)
++		n90_start_firmware(z2);
+ 	apple_z2_read_packet(z2);
++	if (z2->atn_gpio)
++		schedule_delayed_work(&z2->poll_work, msecs_to_jiffies(10));
+ 	return 0;
+ }
+ 
+@@ -329,11 +533,17 @@ static int apple_z2_boot(struct apple_z2 *z2)
+ {
+ 	int error;
+ 
+-	reinit_completion(&z2->boot_irq);
+-	enable_irq(z2->spidev->irq);
+-	gpiod_set_value(z2->reset_gpio, 0);
+-	if (!wait_for_completion_timeout(&z2->boot_irq, msecs_to_jiffies(20)))
+-		return -ETIMEDOUT;
++	if (z2->atn_gpio) {
++		gpiod_set_value(z2->reset_gpio, 0);
++		msleep(20);
++	} else {
++		reinit_completion(&z2->boot_irq);
++		enable_irq(z2->spidev->irq);
++		gpiod_set_value(z2->reset_gpio, 0);
++		if (!wait_for_completion_timeout(&z2->boot_irq,
++						msecs_to_jiffies(20)))
++			return -ETIMEDOUT;
++	}
+ 
+ 	error = apple_z2_upload_firmware(z2);
+ 	if (error) {
+@@ -359,12 +569,17 @@ static int apple_z2_probe(struct spi_device *spi)
+ 	if (!z2->tx_buf)
+ 		return -ENOMEM;
+ 	/* 4096 will end up being rounded up to 8192 due to devres header */
+-	z2->rx_buf = devm_kzalloc(dev, 4000, GFP_KERNEL);
++	z2->rx_buf = devm_kzalloc(dev, APPLE_Z2_RX_BUF_SIZE, GFP_KERNEL);
+ 	if (!z2->rx_buf)
+ 		return -ENOMEM;
+ 
+ 	z2->spidev = spi;
+ 	init_completion(&z2->boot_irq);
++	z2->atn_gpio = devm_gpiod_get_optional(dev, "atn", GPIOD_IN);
++	if (IS_ERR(z2->atn_gpio))
++		return dev_err_probe(dev, PTR_ERR(z2->atn_gpio), "unable to get atn\n");
++	if (z2->atn_gpio)
++		INIT_DELAYED_WORK(&z2->poll_work, apple_z2_poll);
+ 	spi_set_drvdata(spi, z2);
+ 
+ 	/* Reset the device on boot */
+@@ -372,11 +587,14 @@ static int apple_z2_probe(struct spi_device *spi)
+ 	if (IS_ERR(z2->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(z2->reset_gpio), "unable to get reset\n");
+ 
+-	error = devm_request_threaded_irq(dev, z2->spidev->irq, NULL, apple_z2_irq,
+-					  IRQF_ONESHOT | IRQF_NO_AUTOEN,
+-					  "apple-z2-irq", z2);
+-	if (error)
+-		return dev_err_probe(dev, error, "unable to request irq\n");
++	if (!z2->atn_gpio) {
++			error = devm_request_threaded_irq(dev, z2->spidev->irq, NULL,
++						  apple_z2_irq,
++						  IRQF_ONESHOT | IRQF_NO_AUTOEN,
++						  "apple-z2-irq", z2);
++		if (error)
++			return dev_err_probe(dev, error, "unable to request irq\n");
++		}
+ 
+ 	error = device_property_read_string(dev, "firmware-name", &z2->fw_name);
+ 	if (error)
+@@ -386,7 +604,7 @@ static int apple_z2_probe(struct spi_device *spi)
+ 	if (!z2->input_dev)
+ 		return -ENOMEM;
+ 
+-	z2->input_dev->name = (char *)spi_get_device_id(spi)->driver_data;
++	z2->input_dev->name = (const char *)spi_get_device_match_data(spi);
+ 	z2->input_dev->phys = "apple_z2";
+ 	z2->input_dev->id.bustype = BUS_SPI;
+ 
+@@ -423,7 +641,10 @@ static void apple_z2_shutdown(struct spi_device *spi)
+ {
+ 	struct apple_z2 *z2 = spi_get_drvdata(spi);
+ 
+-	disable_irq(z2->spidev->irq);
++	if (z2->atn_gpio)
++		cancel_delayed_work_sync(&z2->poll_work);
++	else
++		disable_irq(z2->spidev->irq);
+ 	gpiod_direction_output(z2->reset_gpio, 1);
+ 	z2->booted = false;
+ }
+@@ -445,8 +666,13 @@ static int apple_z2_resume(struct device *dev)
+ static DEFINE_SIMPLE_DEV_PM_OPS(apple_z2_pm, apple_z2_suspend, apple_z2_resume);
+ 
+ static const struct of_device_id apple_z2_of_match[] = {
+-	{ .compatible = "apple,j293-touchbar" },
+-	{ .compatible = "apple,j493-touchbar" },
++	{ .compatible = "apple,j293-touchbar",
++	  .data = "MacBookPro17,1 Touch Bar" },
++	{ .compatible = "apple,j493-touchbar",
++	  .data = "Mac14,7 Touch Bar" },
++	/* iPhone 4: the Nimbus touchscreen is a Z2 as well. */
++	{ .compatible = "apple,s5l8930-touch",
++	  .data = "Apple N1 multitouch (iPhone 4)" },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, apple_z2_of_match);
+@@ -454,6 +680,7 @@ MODULE_DEVICE_TABLE(of, apple_z2_of_match);
+ static struct spi_device_id apple_z2_of_id[] = {
+ 	{ .name = "j293-touchbar", .driver_data = (kernel_ulong_t)"MacBookPro17,1 Touch Bar" },
+ 	{ .name = "j493-touchbar", .driver_data = (kernel_ulong_t)"Mac14,7 Touch Bar" },
++	{ .name = "s5l8930-touch", .driver_data = (kernel_ulong_t)"Apple N1 multitouch (iPhone 4)" },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(spi, apple_z2_of_id);
+@@ -472,6 +699,7 @@ static struct spi_driver apple_z2_driver = {
+ 
+ module_spi_driver(apple_z2_driver);
+ 
++
+ MODULE_LICENSE("GPL");
+ MODULE_FIRMWARE("apple/dfrmtfw-*.bin");
+ MODULE_DESCRIPTION("Apple Z2 touchscreens driver");

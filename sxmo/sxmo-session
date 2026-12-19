@@ -1,0 +1,30 @@
+#!/bin/sh
+# Start Sxmo inside the mounted image (sxmo-up.sh chroots here as root).
+# The system services run as root, Sxmo itself as "user".
+# Logs: /var/log/sxmo-session.log, /var/log/seatd.log, ~user/.local/state/sxmo.log
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SXMO_USER=${SXMO_USER:-user}
+uid=$(id -u "$SXMO_USER")
+run=/run/user/$uid
+mkdir -p "$run" /var/log /run/dbus
+chown "$SXMO_USER" "$run" && chmod 700 "$run"
+# wlroots hands the keymap to clients through shm_open(): without /dev/shm
+# no key reaches sway.
+grep -q " /dev/shm " /proc/mounts || mount -t tmpfs -o mode=1777,nosuid,nodev shm /dev/shm
+# The image is built in a user namespace that maps only root.
+[ "$(stat -c %u "/home/$SXMO_USER")" = "$uid" ] || chown -R "$SXMO_USER:$SXMO_USER" "/home/$SXMO_USER"
+# lisgd (edge gestures) fails without a touchscreen; none has a driver yet.
+if ! grep -q "ABS=" /proc/bus/input/devices; then
+  su "$SXMO_USER" -c "mkdir -p ~/.cache/sxmo && touch ~/.cache/sxmo/sxmo.nogesture"
+fi
+
+# libinput ignores devices without udev's ID_INPUT_* tags.
+pidof udevd >/dev/null || udevd --daemon
+udevadm trigger --action=add
+udevadm settle -t 10
+
+pidof dbus-daemon >/dev/null || dbus-daemon --system --fork 2>/dev/null
+pidof seatd >/dev/null || { seatd -g video >/var/log/seatd.log 2>&1 & sleep 1; }
+
+exec su -l "$SXMO_USER" -c "XDG_RUNTIME_DIR=$run LIBSEAT_BACKEND=seatd sxmo_swayinit.sh" \
+  >/var/log/sxmo-session.log 2>&1
